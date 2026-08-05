@@ -1,0 +1,187 @@
+---
+title: "human_heatmaps"
+output: html_document
+date: "2026-07-17"
+---
+
+dedicate this notebook towards making heatmaps since we keep crashing
+```{r}
+library(tradeSeq)
+library(dplyr)
+library(viridis)
+library(pheatmap)
+
+genes_of_interest <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+```
+
+load the genes of interest + the batches fitted from last notebook
+```{r}
+sce_ts <- readRDS("sce_ts_small_human.rds")
+
+batch_files <- list.files("gam_batches", pattern = "^batch_.*\\.rds$", full.names = TRUE)
+batch_objects <- lapply(batch_files, readRDS)
+```
+
+load or rebuild the association stats (need for knit)
+```{r}
+if (file.exists("assoc_res_human.rds")) {
+  assoc_res <- readRDS("assoc_res_human.rds")
+} else {
+  assoc_list <- lapply(batch_objects, function(obj) {
+    res <- associationTest(obj, lineages = TRUE)
+    res$gene <- rownames(res)
+    res
+  })
+  small_assoc <- associationTest(sce_ts, lineages = TRUE)
+  small_assoc$gene <- rownames(small_assoc)
+  assoc_list[[length(assoc_list) + 1]] <- small_assoc
+
+  assoc_res <- do.call(rbind, assoc_list)
+  assoc_res <- assoc_res[!duplicated(assoc_res$gene), ]
+  assoc_res <- assoc_res[order(assoc_res$waldStat, decreasing = TRUE), ]
+  rownames(assoc_res) <- assoc_res$gene
+}
+```
+
+get the 200 most DE genes for heatmap, add target genes
+```{r}
+top_n <- min(200, nrow(assoc_res))
+top200 <- rownames(assoc_res)[1:top_n]
+genes_for_heatmap <- unique(c(top200, genes_of_interest))
+n_pts <- 100
+
+predict_any <- function(gene, n_points) {
+  for (obj in batch_objects) {
+    if (gene %in% rownames(obj)) {
+      pred <- predictSmooth(obj, gene = gene, nPoints = n_points, tidy = TRUE)
+      return(pred[pred$lineage == 1, "yhat"])
+    }
+  }
+  if (gene %in% rownames(sce_ts)) {
+    pred <- predictSmooth(sce_ts, gene = gene, nPoints = n_points, tidy = TRUE)
+    return(pred[pred$lineage == 1, "yhat"])
+  }
+  rep(NA_real_, n_points)
+}
+
+smooth_list <- lapply(genes_for_heatmap, function(g) predict_any(g, n_pts))
+
+smooth_mat <- do.call(rbind, smooth_list)
+rownames(smooth_mat) <- genes_for_heatmap
+colnames(smooth_mat) <- paste0("pt_", seq_len(n_pts))
+smooth_mat <- smooth_mat[complete.cases(smooth_mat), ]
+
+smooth_mat_scaled <- t(scale(t(smooth_mat)))
+smooth_mat_scaled <- pmin(pmax(smooth_mat_scaled, -2.5), 2.5)
+```
+
+create the global heatmap
+```{r}
+row_annot <- data.frame(
+  row.names  = rownames(smooth_mat_scaled),
+  Gene_Class = dplyr::case_when(
+    rownames(smooth_mat_scaled) %in% c("SELENON")          ~ "Target (SELENON)",
+    rownames(smooth_mat_scaled) %in% c("ELL2")             ~ "Target (ELL2)",
+    rownames(smooth_mat_scaled) %in% c("PAX7", "MYF5", "MYOD1", "MYOG") ~ "Myogenic Marker",
+    TRUE ~ "Variable Feature"
+  )
+)
+
+annot_row_colors <- list(Gene_Class = c(
+  "Target (SELENON)" = "#E41A1C",
+  "Target (ELL2)"    = "#FF7F00",
+  "Myogenic Marker"  = "#377EB8",
+  "Variable Feature" = "grey85"
+))
+
+pt_seq     <- seq(0, 1, length.out = n_pts)
+col_annot  <- data.frame(row.names = colnames(smooth_mat_scaled), Pseudotime = pt_seq)
+annot_col_colors <- list(Pseudotime = viridis(100, option = "plasma"))
+
+p1 <- pheatmap(
+  smooth_mat_scaled,
+  color             = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows      = TRUE,
+  cluster_cols      = FALSE,
+  show_rownames     = FALSE,
+  show_colnames     = FALSE,
+  annotation_row    = row_annot,
+  annotation_col    = col_annot,
+  annotation_colors = c(annot_row_colors, annot_col_colors),
+  cutree_rows       = 5,
+  border_color      = NA,
+  fontsize          = 9,
+  width             = 10,
+  height            = 12
+)
+p1
+```
+
+export the csv with all the too differentially expressed genes
+```{r}
+genes_for_table <- unique(c(top200, genes_of_interest))
+
+heatmap_gene_stats <- assoc_res[genes_for_table, ]
+heatmap_gene_stats$Gene_Class <- ifelse(
+  rownames(heatmap_gene_stats) %in% genes_of_interest, 
+  "Target / Marker", 
+  "Top 200 Dynamic"
+)
+heatmap_gene_stats <- heatmap_gene_stats[order(heatmap_gene_stats$waldStat, decreasing = TRUE), ]
+
+write.csv(heatmap_gene_stats, file = "top_200_genes_human_cell_3.0.csv", row.names = TRUE)
+head(heatmap_gene_stats, 200)
+```
+
+create the local heatmap
+```{r}
+res <- 150
+
+smooth_6 <- do.call(rbind, lapply(genes_of_interest, function(g) {
+  pred    <- predictSmooth(sce_ts, gene = g, nPoints = res, tidy = TRUE)
+  pred_l1 <- pred$yhat[pred$lineage == 1]
+  if (length(pred_l1) == res) pred_l1 else rep(NA_real_, res)
+}))
+
+rownames(smooth_6) <- genes_of_interest
+colnames(smooth_6) <- paste0("pt_", seq_len(res))
+
+trim_cutoff <- floor(res * 1.0) 
+smooth_6_trimmed <- smooth_6[, 1:trim_cutoff, drop = FALSE] 
+smooth_6_scaled <- t(scale(t(smooth_6_trimmed)))
+smooth_6_scaled <- pmin(pmax(smooth_6_scaled, -2.5), 2.5)
+
+row_ann_6 <- data.frame(
+  row.names = rownames(smooth_6_scaled),
+  Gene      = rownames(smooth_6_scaled) 
+)
+
+ann_row_colors_6 <- list(
+  Gene = c("PAX7"    = "#1A5276", 
+           "MYF5"    = "#2E86C1", 
+           "MYOD1"   = "#28B463", 
+           "MYOG"    = "#1E8449", 
+           "SELENON" = "#C0392B", 
+           "ELL2"    = "#E74C3C")
+)
+
+pt_seq_6  <- seq(0, 1.0, length.out = trim_cutoff)
+col_ann_6 <- data.frame(row.names = colnames(smooth_6_scaled), Pseudotime = pt_seq_6)
+ann_col_colors_6 <- list(Pseudotime = viridis(100, option = "plasma"))
+
+p2 <- pheatmap(
+  smooth_6_scaled,
+  color             = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows      = FALSE,   
+  cluster_cols      = FALSE,
+  show_rownames     = FALSE,  
+  show_colnames     = FALSE,
+  fontsize_row      = 12,
+  annotation_row    = row_ann_6,
+  annotation_col    = col_ann_6,
+  annotation_colors = c(ann_row_colors_6, ann_col_colors_6),
+  cellheight        = 45,
+  border_color      = NA,
+)
+p2
+```

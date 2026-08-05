@@ -1,0 +1,176 @@
+---
+title: "human_cell_analysis3.0"
+output: html_document
+date: "2026-07-17"
+---
+Try to re-annotate the cells locally within that 1 lower cluster. Since all of the cells are in the same cluster it does not show any differentiation. 
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+```
+
+Load the seurat object
+```{r}
+human_data_path <- '/Users/aaronquan/human.combined.final.annotated.250603 (1).rds'
+so_human <- readRDS(human_data_path)
+
+head(so_human@meta.data)
+```
+
+Remove the XLMTM cells
+```{r}
+excluded_disease <- "XLMTM"
+so_human <- subset(so_human, subset = condition != excluded_disease)
+
+so_human$AAcelltype.orig <- droplevels(so_human$AAcelltype.orig)
+table(so_human$AAcelltype.orig)
+```
+
+Subset to the cells of interest
+```{r}
+musc_states <- c("MuSCs", "Fusing", "Activated", "CALCR+ MuSCs")
+so_musc <- subset(so_human, subset = AAcelltype.orig %in% musc_states)
+so_musc$AAcelltype.orig <- droplevels(so_musc$AAcelltype.orig)
+
+table(so_musc$AAcelltype.orig)
+```
+
+Plot those cells only
+```{r}
+DimPlot(so_musc, group.by = "AAcelltype.orig") +
+  labs(title = "muscs + activated + fusing + calcr+, original labels")
+```
+This is the singular cluster we want to try to break out
+
+Re-annotate with cleaner names
+```{r}
+label_map <- c(
+  "MuSCs"          = "MuSC", #not sure what to label these as
+  "Activated"      = "MuSC - Activated",
+  "Fusing"         = "MuSC - Fusing",
+  "CALCR+ MuSCs"   = "MuSC + CALCR"
+)
+
+so_musc$musc_subtype <- unname(label_map[as.character(so_musc$AAcelltype.orig)])
+table(so_musc$musc_subtype)
+
+DimPlot(so_musc, group.by = "musc_subtype")
+```
+Annotated cell labels
+
+so_human isn't needed again after this point - remove it for memory preservation
+```{r}
+rm(so_human)
+gc()
+```
+
+Re-cluster: play with dims/resolution below until it looks right
+```{r}
+so_musc <- FindVariableFeatures(so_musc, nfeatures = 2000)
+
+#temportarily b/c pax7 dominating
+VariableFeatures(so_musc) <- setdiff(VariableFeatures(so_musc), "PAX7")
+
+so_musc <- ScaleData(so_musc)
+so_musc <- RunPCA(so_musc)
+```
+
+```{r}
+ElbowPlot(so_musc, ndims = 30)
+```
+assuming elbow around pc 10
+```{r}
+local_dims <- 1:10        # adjust based on the elbow plot
+local_resolution <- 0.05   # adjust for more/fewer clusters
+
+so_musc <- RunUMAP(so_musc, dims = local_dims)
+so_musc <- FindNeighbors(so_musc, dims = local_dims)
+so_musc <- FindClusters(so_musc, resolution = local_resolution)
+
+# plot to confirm good clustering
+p_clusters_numeric <- DimPlot(so_musc, group.by = "seurat_clusters")
+p_clusters_named <- DimPlot(so_musc, group.by = "musc_subtype")
+
+p_clusters_numeric
+p_clusters_named
+```
+I chose dim 10 and res 0.05 because if we look at the activated cells, we want those to be in a seperate cluster from the rest of the cells, it is a state of differentiation. In this activated cells are solely in cluster 3.
+
+Feature plot over this clustering
+```{r}
+target_genes <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+
+p_expr_local <- FeaturePlot(so_musc, features = target_genes, order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+p_expr_local
+```
+Pax7 expression is just everywhere which makes it hard to pinpoint where to start and end pseudotime. 
+
+For this notebook I think that Pax7 and Myf5 should agree locally which cluster to start at, this is probably cluster 3 or cluster 1. I lean slightly towards cluster 1 but we need to discuss this. 
+
+Pseudotime over this clustering
+```{r}
+library(SingleCellExperiment)
+library(slingshot)
+library(ggnewscale)
+library(RColorBrewer)
+
+umap_embed <- Embeddings(so_musc, reduction = "umap")
+umap_df <- as.data.frame(umap_embed)
+colnames(umap_df) <- c("UMAP1", "UMAP2")
+umap_df$celltype <- as.character(so_musc$musc_subtype)
+
+cluster_ids <- so_musc$musc_subtype
+
+sce <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_musc, assay = "RNA", layer = "counts")),
+  colData = so_musc@meta.data
+)
+reducedDims(sce)$UMAP <- umap_embed
+
+sce <- slingshot(sce, clusterLabels = cluster_ids, reducedDim = "UMAP", start.clus = 0, approx_points = 100)
+
+pt_matrix <- slingPseudotime(sce)
+so_musc$pseudotime <- rowMeans(pt_matrix, na.rm = TRUE)
+umap_df$pseudotime <- so_musc$pseudotime
+
+p_pt <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = pseudotime), size = 0.5, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+p_pt
+```
+
+Lineage over pseudotime
+```{r}
+curves_raw <- slingCurves(sce, as.df = TRUE)
+dim_cols <- colnames(curves_raw)[1:2]
+colnames(curves_raw)[colnames(curves_raw) == dim_cols[1]] <- "UMAP1"
+colnames(curves_raw)[colnames(curves_raw) == dim_cols[2]] <- "UMAP2"
+curves_raw$lineage_label <- paste("Lineage", curves_raw$Lineage)
+
+lineage_levels_local <- sort(unique(curves_raw$lineage_label))
+lineage_colors_local <- setNames(
+  RColorBrewer::brewer.pal(max(3, length(lineage_levels_local)), "Dark2")[seq_along(lineage_levels_local)],
+  lineage_levels_local
+)
+
+p_states <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = celltype), size = 0.5, alpha = 0.6) +
+  new_scale_color() +
+  geom_path(data = curves_raw, aes(UMAP1, UMAP2, group = lineage_label, color = lineage_label), linewidth = 1.2) +
+  scale_color_manual(values = lineage_colors_local, name = "lineage") +
+  theme_classic()
+p_states
+```
+
+Save so_musc and sce here, finish the tradeseq and heatmaps in other notebooks
+```{r}
+saveRDS(so_musc, "so_musc_reannotated.rds")
+saveRDS(sce, "sce_musc_reannotated.rds")
+```
+
+make a pseudotime clustering instead of just the umap clustering colored by pseudotime
+
+genes for checking symmetric vs asymmetric division of cells : 

@@ -1,0 +1,302 @@
+---
+title: "human_cell_analysis1.2"
+output: html_document
+date: "2026-07-06"
+---
+
+```{r}
+library(Seurat)
+library(SingleCellExperiment)
+library(dplyr)
+library(ggplot2)
+library(RColorBrewer)
+library(scales)
+library(ggnewscale)
+library(pheatmap)
+library(igraph)
+```
+
+```{r}
+# load the seruat obj and remove the disease 
+
+# swap this path with the 32 sample one 
+human_data_path <- "/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/human.combined.final.annotated.250603 (1).rds"
+so_human <- readRDS(human_data_path)
+
+# xltm1 samples need to be removed
+excluded_disease <- "XLMTM"
+# exclude
+excluded_samples <- unique(
+  so_human@meta.data$sample[so_human@meta.data$condition == excluded_disease]
+)
+so_human <- subset(so_human, subset = condition != excluded_disease)
+head(so_human)
+```
+
+```{r}
+DimPlot(so_human)
+DimPlot(so_human, group.by = "seurat_clusters")
+```
+
+```{r}
+# preprocessing
+
+# determine optimal number of dimensions (18)
+p_elbow <- ElbowPlot(so_human, ndims = 50)
+ggsave("elbowplot.png", p_elbow, width = 6, height = 5)
+p_elbow
+
+# process seruat object 
+so_human <- NormalizeData(so_human)
+so_human <- FindVariableFeatures(so_human, nfeatures = 2000)
+so_human <- ScaleData(so_human)
+so_human <- RunPCA(so_human)
+
+# resolution from trial and error (0.02)
+so_human <- RunUMAP(so_human, dims = 1:18)
+so_human <- FindNeighbors(so_human, dims = 1:18)
+so_human <- FindClusters(so_human, resolution = 0.02)
+
+# plot the DimPLot to show clustering 
+p_dim <- DimPlot(so_human, reduction = "umap", group.by = "seurat_clusters", pt.size = 0.7) +
+  theme(plot.title = element_text(face = "bold"),
+        axis.title = element_text(face = "bold"),
+        legend.title = element_text(face = "bold")) +
+  labs(x = "UMAP 1", y = "UMAP 2", color = "cluster")
+ggsave("umap_clusters.png", p_dim, width = 7, height = 6)
+p_dim
+
+# plot the individual gene expression plots for target
+# capitalize because we are now working with a human data 
+target_genes_human <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+p_feat <- FeaturePlot(so_human, features = target_genes_human, reduction = "umap",
+                       ncol = 3, pt.size = 1.5, order = TRUE) &
+  scale_colour_distiller(palette = "Spectral", direction = -1, name = "Expression") &
+  theme(
+        axis.title = element_text(face = "bold"),
+        legend.title = element_text(face = "bold"))
+ggsave("target_genes_featureplot.png", p_feat, width = 10, height = 8)
+p_feat
+
+# save seruat obj so we dont need to keep it in the directory 
+saveRDS(so_human, file = "so_human_filtered_processed.rds")
+```
+```{r}
+# calculate pseudotime analysis
+
+library(Seurat)
+library(SingleCellExperiment)
+library(slingshot)
+library(ggplot2)
+
+so_human <- readRDS("so_human_filtered_processed.rds")
+
+# pick the start cluster based on pax7 
+# would pick cluster 3 because of high pax7 concentration
+pax7_by_cluster <- AverageExpression(so_human, features = "PAX7", group.by = "seurat_clusters")$RNA
+start_cluster <- colnames(pax7_by_cluster)[which.max(pax7_by_cluster["PAX7", ])]
+
+umap_embed <- Embeddings(so_human, "umap")
+sce <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_human, assay = "RNA", layer = "counts")),
+  colData = so_human@meta.data
+)
+reducedDims(sce)$UMAP <- umap_embed
+
+sce <- slingshot(sce, clusterLabels = Idents(so_human), reducedDim = "UMAP",
+                  start.clus = start_cluster, approx_points = 100)
+
+pt_matrix <- slingPseudotime(sce)
+so_human$pseudotime <- rowMeans(pt_matrix, na.rm = TRUE)
+
+# plot pseudotime on umap
+umap_df <- as.data.frame(umap_embed)
+colnames(umap_df) <- c("UMAP1", "UMAP2")
+umap_df$pseudotime <- so_human$pseudotime
+
+p_pt <- ggplot(umap_df, aes(UMAP1, UMAP2, color = pseudotime)) +
+  geom_point(size = 0.6) +
+  scale_color_viridis_c(option = "plasma") +
+  theme_classic()
+ggsave("human_pseudotime_umap.png", p_pt, width = 7, height = 6)
+p_pt
+```
+```{r}
+
+```
+
+```{r}
+# selenon differntial expression
+
+selenon_gene <- "SELENON"
+
+# get all of the cells that are expressing selenon at any counts
+selenon_counts <- GetAssayData(so_human, assay = "RNA", layer = "counts")[selenon_gene, ]
+# subset it so that if counts exists, we denote it as a Selenon+ cell, and a count does not exist as a Selenon- cell
+so_human$selenon_status <- ifelse(selenon_counts > 0, "Selenon+", "Selenon-")
+
+# create a dataframe that stores the umap coords from our precomputed DimPlot so that after we can refer to the dataframe remotely 
+cell_meta <- data.frame(
+  cell = colnames(so_human),
+  selenon_status = so_human$selenon_status,
+  UMAP_1 = Embeddings(so_human, "umap")[, 1],
+  UMAP_2 = Embeddings(so_human, "umap")[, 2]
+)
+saveRDS(cell_meta, "cell_meta_for_plots.rds")
+
+print(table(so_human$selenon_status))
+# denote identity class of cell
+Idents(so_human) <- "selenon_status"
+
+# do a differential expression test between selenon+ and selenon- 
+de_selenon <- FindMarkers(
+  so_human,
+  ident.1 = "Selenon+",
+  ident.2 = "Selenon-",
+  logfc.threshold = 0.25,
+  min.pct = 0.1,
+  test.use = "wilcox" #default test for seurat objects, although Wald seems to be more popular for sc-RNAseq
+)
+de_selenon$gene <- rownames(de_selenon)
+de_selenon <- de_selenon[order(de_selenon$p_val_adj), ]
+write.csv(de_selenon, "selenon_pos_vs_neg_DE.csv", row.names = FALSE)
+
+# volcano plot to visualize the DE
+de_selenon$sig <- de_selenon$p_val_adj < 0.05 & abs(de_selenon$avg_log2FC) > 0.25
+p_volc <- ggplot(de_selenon, aes(x = avg_log2FC, y = -log10(p_val_adj), color = sig)) +
+  geom_point(alpha = 0.6, size = 1) +
+  scale_color_manual(values = c("grey70", "#C0392B"), guide = "none") +
+  labs(title = "SELENON+ vs SELENON- DE", x = "log2 Fold Change", y = "-log10(adj p-value)") +
+  theme_classic() +
+  theme(plot.title = element_text(face = "bold"))
+ggsave("selenon_volcano.png", p_volc, width = 6, height = 5)
+p_volc
+```
+
+```{r}
+# gene regulatory network analysis setup
+library(SCENIC)
+library(GENIE3)
+library(AUCell)
+library(RcisTarget)
+library(Matrix)
+
+exprMat_sparse <- GetAssayData(so_human, assay = "RNA", layer = "counts")
+
+# filter genes while still sparse 
+min_counts_per_gene <- 3 * 0.01 * ncol(exprMat_sparse)
+min_samples <- ncol(exprMat_sparse) * 0.01
+gene_total_counts <- Matrix::rowSums(exprMat_sparse)
+gene_n_cells <- Matrix::rowSums(exprMat_sparse > 0)
+genesKept <- rownames(exprMat_sparse)[
+  gene_total_counts >= min_counts_per_gene & gene_n_cells >= min_samples
+]
+message(sprintf("keeping %d / %d genes after filtering.",
+                 length(genesKept), nrow(exprMat_sparse)))
+
+exprMat_filtered <- as.matrix(exprMat_sparse[genesKept, ])
+rm(exprMat_sparse); gc()
+
+saveRDS(exprMat_filtered, file = "exprMat_filtered_selenon_ell2.rds")
+rm(so_human); gc()  # clear after loading
+```
+
+```{r}
+#GENIE3 (GEne Network Inference with Ensemble of trees) is a powerful machine-learning algorithm used in computational biology to reconstruct directed Gene Regulatory Networks (GRNs) from gene expression data
+
+# genie3 scales badly with cell count
+set.seed(42)
+n_cells_grn <- min(20000, ncol(exprMat_filtered))
+cells_subsample <- sample(colnames(exprMat_filtered), n_cells_grn)
+exprMat_grn <- exprMat_filtered[, cells_subsample]
+# subsample and clear the expression matrix (run algorithm on only 20,000 or else computer will likely crash)
+rm(exprMat_filtered); gc()
+
+# database for DNA binding motifs for human TFs
+# idea is that the genie3 will assign a network based off of co-expression. these databases will give context for direct regulatioj
+db_dir <- "~/Desktop/cisTarget_databases"
+dbs <- c(
+  "500bp" = "hg38__refseq-r80__500bp_up_and_100bp_down_tss.mc9nr.feather",
+  "10kb"  = "hg38__refseq-r80__10kb_up_and_down_tss.mc9nr.feather"
+)
+missing_dbs <- dbs[!file.exists(file.path(path.expand(db_dir), dbs))]
+if (length(missing_dbs) > 0) stop("missing database file(s): ", paste(missing_dbs, collapse = ", "))
+
+# using mc9nr (v9) dbs on purpose - the newer v10_clust feather files aren't readable by the installed rcistarget version 
+data(list = "motifAnnotations_hgnc_v9", package = "RcisTarget")
+motifAnnotations_hgnc <- motifAnnotations_hgnc_v9
+
+scenicOptions <- initializeScenic(org = "hgnc", dbDir = db_dir, dbs = dbs,
+                                   datasetTitle = "Human_Pediatric_Muscle_Selenon_Ell2",
+                                   nCores = 1)
+saveRDS(scenicOptions, "scenicOptions_init.rds")
+
+runCorrelation(exprMat_grn, scenicOptions)
+
+tfs <- getDbTfs(scenicOptions)
+tfs <- intersect(tfs, rownames(exprMat_grn))
+
+# ell2 is a transcription elongation factor, not a classic dna-binding tf,
+if (!("ELL2" %in% tfs)) {
+  message("ell2 has no curated motif in mc9nr - adding manually")
+  tfs <- union(tfs, "ELL2")
+  tfs <- intersect(tfs, rownames(exprMat_grn))
+}
+
+# skip genie3 if it already ran 
+genie3_out <- file.path("int", "1.4_GENIE3_linkList.Rds")
+if (!file.exists(genie3_out)) {
+  runGenie3(exprMat_grn, scenicOptions, regulators = tfs)
+  gc()
+} else {
+  message("genie3 already ran - skipping")
+}
+
+scenicOptions <- runSCENIC_1_coexNetwork2modules(scenicOptions)
+scenicOptions <- runSCENIC_2_createRegulons(scenicOptions)
+scenicOptions <- runSCENIC_3_scoreCells(scenicOptions, exprMat_grn)
+saveRDS(scenicOptions, "scenicOptions_final.rds")
+
+regulons <- loadInt(scenicOptions, "regulons")
+```
+
+```{r}
+regulons_with_selenon <- names(regulons)[sapply(regulons, function(targets) "SELENON" %in% targets)]
+
+if (length(regulons_with_selenon) == 0) {
+  message("selenon not found as a target in any motif-supported regulon - ",
+          "falling back to raw genie3 co-expression links pointing at selenon")
+  linkList <- loadInt(scenicOptions, "genie3ll")
+  selenon_links <- linkList[linkList$targetGene == "SELENON", ]
+  selenon_links <- selenon_links[order(selenon_links$weight, decreasing = TRUE), ]
+  print(head(selenon_links, 20))
+  edges_df <- head(selenon_links, 150)[, c("regulatorGene", "targetGene", "weight")]
+} else {
+  message("selenon is a target in these regulons: ", paste(regulons_with_selenon, collapse = ", "))
+  edges_df <- data.frame(regulatorGene = regulons_with_selenon, targetGene = "SELENON", weight = 1)
+}
+```
+
+```{r}
+# network figure
+
+g <- graph_from_data_frame(edges_df, directed = TRUE)
+
+# only label selenon and ell2 - everything else in the hairball stays unlabeled
+genes_to_label <- intersect(V(g)$name, c("SELENON", "ELL2"))
+label_vec <- ifelse(V(g)$name %in% genes_to_label, V(g)$name, NA)
+node_color <- ifelse(V(g)$name == "SELENON", "#2E86C1",
+              ifelse(V(g)$name == "ELL2", "#C0392B", "grey70"))
+node_size  <- ifelse(V(g)$name %in% c("SELENON", "ELL2"), 8, 3)
+
+set.seed(1)
+lay <- layout_with_fr(g)
+png("ELL2_regulatory_network.png", width = 2000, height = 2000, res = 200)
+plot(g, layout = lay, vertex.label = label_vec, vertex.label.color = "black",
+     vertex.label.cex = 1.1, vertex.color = node_color, vertex.size = node_size,
+     vertex.frame.color = NA, edge.arrow.size = 0.15,
+     edge.color = adjustcolor("grey60", 0.4))
+dev.off()
+
+saveRDS(scenicOptions, "scenicOptions_final.rds")
+```

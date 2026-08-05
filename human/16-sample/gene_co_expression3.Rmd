@@ -1,0 +1,1009 @@
+---
+title: "gene_co_expression3"
+output: html_document
+date: "2026-06-18"
+---
+
+Previous analysis:
+
+Load the Seurat object 
+```{r}
+# load required libraries
+library(Seurat)
+library(SingleCellExperiment)
+library(slingshot)
+library(dplyr)
+library(ggplot2)
+library(RColorBrewer)
+library(scales)
+
+# load seurat from downloads
+so_sat <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/so_sat.rds')
+
+# standard seurat preprocessing
+so_sat <- NormalizeData(so_sat)
+so_sat <- FindVariableFeatures(so_sat, nfeatures = 2000)
+so_sat <- ScaleData(so_sat)
+so_sat <- RunPCA(so_sat)
+
+# we know what the dimensions should be based off our previous analysis 
+so_sat <- RunUMAP(so_sat, dims = 1:24)
+
+# cluster the cells
+so_sat <- FindNeighbors(so_sat, dims = 1:24)
+
+# adjust resolution so we have few distinct clusters
+so_sat <- FindClusters(so_sat, resolution = 0.09)
+
+# flip so that the plot is consistent with what we know
+so_sat[["umap"]]@cell.embeddings[, "umap_1"] <- so_sat[["umap"]]@cell.embeddings[, "umap_1"] * -1
+```
+
+Plot the clusters via standard seurat cluster methods
+```{r}
+# plot cells colored by seurat cluster
+DimPlot(so_sat,
+        reduction  = "umap",
+        group.by   = "seurat_clusters",
+        label      = TRUE,
+        label.size = 5,
+        pt.size    = 0.7) +
+  theme_classic() +
+  labs(title = NULL, x = "UMAP 1", y = "UMAP 2")
+```
+This is actually pretty good because it is similar clustering to what we have been seeing previously. But also, if we look at cluster 0 and 2 we can see that the arm from before has seperated into its own seperate cluster. Hopefully we see that Myog is expressed in that arm.
+
+Color the clusters by time
+```{r}
+# color by timepoint 
+DimPlot(so_sat,
+        reduction = "umap",
+        group.by  = "timepoint",
+        label     = FALSE,
+        pt.size   = 0.7) +
+  theme_classic() +
+  labs(title = NULL, x = "UMAP 1", y = "UMAP 2")
+```
+If we look at the timepoints, we actually have a very similar type of trajectory as found with monocle3. Specifically, it looks like we move up and to the left still, and have 1 distinct cluster breaking out to represent differntiation.
+
+Plot individual gene expression
+```{r}
+# genes we are interested in plotting
+target_genes <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+
+# plot each gene using featureplot
+FeaturePlot(so_sat,
+            features  = target_genes,
+            reduction = "umap",
+            ncol      = 3,
+            pt.size   = 1,
+            order     = TRUE) &
+  scale_colour_distiller(palette = "Spectral", direction = -1, name = "Expression") &
+  theme_classic()
+```
+Like we had kind of hoped, Pax7 Myf5 and Myod1 are all expressed highly in cluster 1, but Myog is highly expressed in its own cluster, cluster 2. This is good evidence that our clusters seperated cells by their gene expression appropriately. 
+
+Build the trajectory analysis via slingshot
+```{r}
+# extract the umap embedding and cluster labels from the seurat object
+umap_embed  <- Embeddings(so_sat, reduction = "umap")
+cluster_ids <- Idents(so_sat)
+
+# build a SingleCellExperiment object 
+
+# When initializing an SCE object or inspecting its components, the key parameters and slots include:
+#   assays (List): The primary data matrices, such as raw counts, CPMs, or normalized values (e.g., \(\log_2(\text{counts} + 1)\)). Genes are rows, cells are columns. Accessed via assay(sce, "counts").
+#   colData (DataFrame): Per-cell metadata (e.g., patient ID, batch, sequencing depth, cell type annotations). Each row represents a cell. Accessed via colData(sce).
+#   rowData (DataFrame): Per-feature metadata (e.g., gene lengths, Ensembl IDs, chromosomal ranges). Each row represents a feature. Accessed via rowData(sce).
+#   reducedDims (List): A list of matrix-like objects storing dimensionality reductions (e.g., PCA, UMAP, t-SNE). Accessed via reducedDim(sce, "PCA").
+
+sce <- SingleCellExperiment(
+  assays  = list(counts = GetAssayData(so_sat, assay = "RNA", layer = "counts")),
+  colData = so_sat@meta.data
+)
+
+# store the umap embedding inside the SCE so slingshot can access it
+reducedDims(sce)$UMAP <- umap_embed
+```
+
+Plot the slingshot analysis
+```{r}
+# we have to modify analysis because we know that pseudotime 0 should be around the bottom
+start_cluster <- "1"
+
+sce <- slingshot(sce,
+                 clusterLabels = cluster_ids,
+                 reducedDim    = "UMAP",
+                 start.clus    = start_cluster,
+                 approx_points = 100) # resolution of principle curves
+```
+
+```{r}
+# extract pseudotime matrix
+pt_matrix <- slingPseudotime(sce)
+
+# average the pseuotime across lineges
+avg_pseudotime <- rowMeans(pt_matrix, na.rm = TRUE)
+
+# add this to the sce object
+sce$pseudotime <- avg_pseudotime
+
+# build a plotting dataframe
+umap_df <- as.data.frame(umap_embed)
+colnames(umap_df) <- c("UMAP1", "UMAP2")
+umap_df$pseudotime <- avg_pseudotime
+umap_df$cluster    <- as.character(cluster_ids)
+umap_df$timepoint  <- so_sat@meta.data$timepoint
+
+# plot the clustered points and color them. by pseudotime
+ggplot(umap_df, aes(x = UMAP1, y = UMAP2, colour = pseudotime)) +
+  geom_point(size = 0.7, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "pseudotime") + # we can change color scale but keeping it consistent with prev analysis for now
+  theme_classic() +
+  labs(x = "UMAP 1", y = "UMAP 2")
+```
+This isn't too bad because it predicts moving up and to the left, however, it kind of thinks that all cells in self-renewal are young compared to differentiation cluster, when we know that there are some 21 dpi cells in self-renewal. 
+
+Plot the trajectories (principle curves)
+```{r}
+# extract the smooth principal curves from slingshot (these are trajecotires)
+curves_raw <- slingCurves(sce, as.df = TRUE)
+
+# renaming to UMAP1 and 2 instead of dim 1 and dim 2
+dim_cols <- colnames(curves_raw)[1:2]
+colnames(curves_raw)[colnames(curves_raw) == dim_cols[1]] <- "UMAP1"
+colnames(curves_raw)[colnames(curves_raw) == dim_cols[2]] <- "UMAP2"
+
+# build a label to distinguish the two lineages
+curves_raw$lineage_label <- paste("Lineage", curves_raw$Lineage)
+
+# how many lineages are found
+n_lineages <- length(slingLineages(sce))
+
+# build color palettes
+lineage_colors <- colorRampPalette(brewer.pal(11, "Spectral"))(n_lineages)
+names(lineage_colors) <- paste("Lineage", seq_len(n_lineages))
+
+# we want to color in the clusters like they were colored before
+n_clusters     <- length(unique(umap_df$cluster))
+cluster_colors <- setNames(hue_pal()(n_clusters), sort(unique(umap_df$cluster)))
+```
+
+```{r}
+# plot clusters with trajectory curves overlaid
+ggplot() +
+  geom_point(data = umap_df,
+             aes(x = UMAP1, y = UMAP2, colour = cluster),
+             size = 0.5, alpha = 0.5) +
+  geom_path(data = curves_raw,
+            aes(x = UMAP1, y = UMAP2,
+                group = lineage_label,
+                colour = lineage_label),
+            linewidth = 1.3) +
+  scale_colour_manual(
+    values = c(cluster_colors, lineage_colors),
+    breaks = names(lineage_colors),
+    name   = NULL
+  ) +
+  guides(colour = guide_legend(override.aes = list(size = 3, linewidth = 2))) +
+  theme_classic() +
+  labs(x = "UMAP 1", y = "UMAP 2")
+```
+This is good! The algorithms calculated 2 distinct lineages in this plot, which is much better than the 7 we were seeing before. Also, it kind of looks like its distinguishing self-renewal vs differentiation lineages, although im not 100% sure. I would like lineage 2 to move down instead of up towards the end. 
+
+Plot lineages with timepoint label for refernece
+```{r}
+library(ggnewscale)
+
+# color cells by timepoint to confirm that the trajectory direction is biologically correct:
+timepoint_levels <- c("non-inj", "0_5dpi", "2dpi", "3_5dpi", "5dpi", "10dpi", "21dpi")
+umap_df$timepoint <- factor(umap_df$timepoint, levels = timepoint_levels)
+
+ggplot() +
+  geom_point(data = umap_df,
+             aes(x = UMAP1, y = UMAP2, colour = timepoint),
+             size = 0.7, alpha = 0.8) +
+  # reset the color scale
+  new_scale_color() +
+  # plot the lineages with a new color scale to match above plot  
+  geom_path(data = curves_raw,
+            aes(x = UMAP1, y = UMAP2,
+                group = lineage_label,
+                colour = lineage_label),
+            linewidth = 1.3) +
+  scale_colour_manual(values = lineage_colors, name = "Lineage") +
+  
+  theme_classic() +
+  labs(x = "UMAP 1", y = "UMAP 2")
+```
+We can see that the lineages differentiate around mostly the green cluster, which is 3.5 dpi. this means we should look for bifurcation around that time. 
+
+Now that we have finished recreaating trajectory analysis using slingshot, we can move onto doing tradeSeq with our new SCE object. 
+
+Setup for tradeSeq object
+```{r}
+library(tradeSeq)
+library(BiocParallel)
+
+# extract pseudotime and cell weights directly from the slingshot SCE object
+pt_matrix   <- slingPseudotime(sce)
+cw_matrix   <- slingCurveWeights(sce)
+
+# subset out our 6 genes of interst so we don't break my computer
+genes_of_interest <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+counts_full    <- assay(sce, "counts")
+counts_targets <- counts_full[rownames(counts_full) %in% genes_of_interest, ]
+sce_targets <- sce[rownames(sce) %in% genes_of_interest, ]
+
+# Fit the GAM by passing the SCE directly (but only to the 6 genes)
+# tradeSeq automatically grabs the pseudotime and weights from the object
+set.seed(42) # default random seed
+sce_ts <- fitGAM(counts  = sce_targets,
+                 nknots  = 6, # Number of knots used to fit the GAM. Defaults to 6. It is recommended to use the `evaluateK` function to guide in selecting an appropriate number of knots.
+                 verbose = TRUE)
+
+saveRDS(sce_ts, file = "tradeseq_genes_of_interest.rds")
+```
+
+Interlude to find the optimal number of knots --> optimal number is 6
+```{r}
+# Run this on your FULL slingshot object, not the 6-gene subset
+set.seed(42)
+
+# evaluateK will automatically sample a random subset of genes 
+icMat <- evaluateK(counts  = sce, 
+                   k       = 3:10, 
+                   nGenes  = 200, # Test 200 random genes to get a stable plot
+                   verbose = TRUE, 
+                   plot    = TRUE)
+```
+Plotting each gene's expression patterns over lineages
+```{r}
+# for each gene, plot the raw log-normalized expression as points
+# and overlay the fitted GAM smooth curves for each lineage
+
+# extract pseudotime and cell weights for plotting
+pt_df <- as.data.frame(pt_matrix)
+colnames(pt_df) <- paste0("Lineage", seq_len(ncol(pt_df)))
+
+# assign each cell to its dominant lineage
+dominant_lineage <- apply(cw_matrix, 1, which.max)
+
+# use a consistent spectral color per lineage
+lineage_colors_ts <- colorRampPalette(brewer.pal(11, "Spectral"))(n_lineages)
+names(lineage_colors_ts) <- as.character(seq_len(n_lineages))
+
+# Extract pseudotime values of the 6 knots from the tradeSeq model metadata
+knot_pos <- metadata(sce_ts)$tradeSeq$knots
+
+# print where knots are in pseudotime
+for(i in seq_along(knot_pos)) {
+  cat(sprintf("Knot %d: %.2f\n", i, knot_pos[i]))
+}
+
+# Initialize a list to hold the plots (we will print them after)
+plot_list_raw <- list()
+for (gene in rownames(counts_targets)) {
+
+  # log-normalize expression for plotting (this should not matter because each lineage has cells from each timestamp)
+  raw_expr <- log1p(as.numeric(counts_targets[gene, ]))
+
+  # use lineage 1 pseudotime as the x-axis for each cell
+  # cells not on a lineage (NA) are assigned via their dominant lineage column
+  cell_pt <- ifelse(!is.na(pt_matrix[, 1]), pt_matrix[, 1], pt_matrix[, 2])
+
+  cell_df <- data.frame(
+    pseudotime = cell_pt,
+    expression = raw_expr,
+    lineage    = as.character(dominant_lineage)
+  )
+
+  # make the plot vs pseudotime
+  p_raw <- ggplot() +
+    geom_point(data = cell_df,
+               aes(x = pseudotime, y = expression, colour = lineage),
+               size = 0.6, alpha = 0.35) +
+    scale_colour_manual(
+      values = lineage_colors_ts,
+      labels = c("1" = "Lineage 1",
+                 "2" = "Lineage 2"),
+      name   = NULL
+    ) +
+    ggtitle(gene) +
+    theme_classic() +
+    theme(
+      plot.title      = element_text(face = "bold", hjust = 0.5),
+      legend.position = "bottom"
+    ) +
+    ylab("log(count + 1)") +
+    xlab("Pseudotime")
+
+  # Save to respective lists
+  plot_list_raw[[gene]] <- p_raw
+}
+
+# stitch all 6 gene plots into the figure
+library(cowplot)
+final_figure_raw <- plot_grid(plotlist = plot_list_raw, ncol = 2)
+print(final_figure_raw)
+```
+This tells us that there is a lot of Sepn1 and Ell2 in linage 1 (not so much for lineage 2). This also tells us that the level of expression is pretty low throughout. Does that make sense though? Is there a lot of low-mid level expression in cells that end up differentiating?
+
+
+Lets add on the smoothed plots to show more general trend
+```{r}
+# Do the same thing but show a smoothed lineage line over it
+plot_list_raw <- list()
+plot_list_smooth <- list()
+
+for (gene in rownames(counts_targets)) {
+
+  # log-normalize expression for plotting
+  raw_expr <- log1p(as.numeric(counts_targets[gene, ]))
+
+  # use lineage 1 pseudotime as the x-axis for each cell
+  # cells not on a lineage (NA) are assigned via their dominant lineage column
+  cell_pt <- ifelse(!is.na(pt_matrix[, 1]), pt_matrix[, 1], pt_matrix[, 2])
+
+  cell_df <- data.frame(
+    pseudotime = cell_pt,
+    expression = raw_expr,
+    lineage    = as.character(dominant_lineage)
+  )
+
+  # get the fitted smooth from tradeSeq for each lineage
+  smoother_df <- do.call(rbind, lapply(seq_len(n_lineages), function(i) {
+    pred      <- predictSmooth(sce_ts, gene = gene, nPoints = 100, tidy = TRUE)
+    sub       <- pred[pred$lineage == i, ]
+    sub$lineage <- as.character(i)
+    sub
+  }))
+  smoother_df$yhat_log <- log1p(smoother_df$yhat)
+
+  # base plot
+  p_raw <- ggplot() +
+    geom_point(data = cell_df,
+               aes(x = pseudotime, y = expression, colour = lineage),
+               size = 0.6, alpha = 0.35) +
+    scale_colour_manual(
+      values = lineage_colors_ts,
+      labels = c("1" = "Lineage 1 (differentiation)",
+                 "2" = "Lineage 2 (self-renewal)"),
+      name   = NULL
+    ) +
+    ggtitle(gene) +
+    theme_classic() +
+    theme(
+      plot.title      = element_text(face = "bold", hjust = 0.5),
+      legend.position = "bottom"
+    ) +
+    ylab("log(count + 1)") +
+    xlab("Pseudotime")
+
+  # smoothed plot
+  # we can just add the geom_line on top of our already built p_raw
+  p_smooth <- p_raw +
+    geom_line(data = smoother_df,
+              aes(x = time, y = yhat_log, colour = lineage),
+              linewidth = 1.2)
+
+  # save to respective lists
+  plot_list_raw[[gene]] <- p_raw
+  plot_list_smooth[[gene]] <- p_smooth
+}
+
+final_figure_smooth <- plot_grid(plotlist = plot_list_smooth, ncol = 2)
+print(final_figure_smooth)
+```
+Interestingly there seems to be some high expression of Sepn1 and Ell2 towards the end of the 21 dpi for cells in lineage 2 (self-renewal). The peak towards the 30 pseudotime is definetly just those few outlier cells with high epxression found in cluster 5. 
+
+RUN THIS IF WE NEED TO EXTRACT THE FITGAM AGAIN
+```{r}
+sce_ts_full <- readRDS("tradeseq_variable_features.rds")
+```
+
+Association test will tell us how dynamic these genes are. We run a test with null hypothesis that they will not differentiate from the lineage, and if we see something with a high Ward or low p val then we know it is differentially expressed
+```{r}
+# Run associationTest across all variable features.
+assoc_res <- associationTest(sce_ts_full, lineages = TRUE)
+assoc_res$gene <- rownames(assoc_res)
+
+# Sort by global Wald statistic descending (most dynamic genes first)
+assoc_res <- assoc_res[order(assoc_res$waldStat, decreasing = TRUE), ]
+n_total_genes <- nrow(assoc_res)
+
+# Report the genes of interest
+cat(sprintf("%-12s | %6s | %6s | %10s | %s\n",
+            "Gene", "Rank", "/ Total", "Wald", "Top %"))
+cat(strrep("-", 52), "\n")
+for (g in genes_of_interest) {
+  if (g %in% rownames(assoc_res)) {
+    rank <- match(g, rownames(assoc_res))
+    pct  <- round(100 * (1 - rank / n_total_genes), 1)
+    wald <- round(assoc_res[g, "waldStat"], 1)
+    cat(sprintf("%-12s | %6d | %6d | %10.1f | %.1f%%\n",
+                g, rank, n_total_genes, wald, pct))
+  } else {
+    cat(sprintf("%-12s | NOT IN MODEL\n", g))
+  }
+}
+```
+This is not so good.... this is essentially telling us that Pax7, Myf5, Myod1, and Myog are differntially expressed relative to the lineage, however Sepn1 and Ell2 are not...
+
+Figure c from the paper: Heatmap for the top 200 genes that are associated with the neuronal lineage, as identified with the associationTest procedure from tradeSeq
+```{r}
+# top 200 dynamically expressed genes + our 6 of interest
+top200 <- rownames(assoc_res)[1:200]
+genes_for_heatmap <- unique(c(top200, genes_of_interest))
+
+# 100 evenly spaced points along pseudotime
+n_pts <- 100
+
+# predict relatedness
+smooth_list <- lapply(genes_for_heatmap, function(g) {
+  tryCatch({
+    pred    <- predictSmooth(sce_ts_full, gene = g, nPoints = n_pts, tidy = TRUE)
+    pred_l1 <- pred[pred$lineage == 1, "yhat"]
+    if (length(pred_l1) == n_pts) pred_l1 else rep(NA_real_, n_pts)
+  }, error = function(e) rep(NA_real_, n_pts))
+})
+
+smooth_mat <- do.call(rbind, smooth_list)
+rownames(smooth_mat) <- genes_for_heatmap
+colnames(smooth_mat) <- paste0("pt_", seq_len(n_pts))
+
+# remove any genes where prediction failed entirely
+smooth_mat <- smooth_mat[complete.cases(smooth_mat), ]
+
+# z-score each gene across pseudotime
+smooth_mat_scaled <- t(scale(t(smooth_mat)))
+
+# Clamp to ±2.5 SD to prevent extreme outliers from dominating the colorscale
+smooth_mat_scaled <- pmin(pmax(smooth_mat_scaled, -2.5), 2.5)
+```
+```{r}
+library(viridis)
+library(pheatmap)
+# build annotations for the heatmap
+row_annot <- data.frame(
+  row.names  = rownames(smooth_mat_scaled),
+  Gene_Class = dplyr::case_when(
+    rownames(smooth_mat_scaled) %in% c("Sepn1")          ~ "Target (SEPN1)",
+    rownames(smooth_mat_scaled) %in% c("Ell2")          ~ "Target (ELL2)",
+    rownames(smooth_mat_scaled) %in% c("Pax7", "Myf5", "Myod1", "Myog") ~ "Myogenic Marker",
+    TRUE ~ "Variable Feature"
+  )
+)
+annot_row_colors <- list(Gene_Class = c(
+  "Target (SEPN1)" = "#E41A1C",
+  "Target (ELL2)" = "#E41",
+  "Myogenic Marker"     = "#377EB8", # Pax7, Myf5, Myod1, Myog
+  "Variable Feature"    = "grey85"
+))
+
+# plot a pseudotime gradient so we can see when association matters
+pt_seq     <- seq(0, 1, length.out = n_pts)
+col_annot  <- data.frame(row.names = colnames(smooth_mat_scaled), Pseudotime = pt_seq)
+annot_col_colors <- list(Pseudotime = viridis(100, option = "plasma"))
+
+# plot heatmap
+pheatmap(
+  smooth_mat_scaled,
+  color             = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows      = TRUE,
+  cluster_cols      = FALSE,
+  show_rownames     = FALSE,
+  show_colnames     = FALSE,
+  annotation_row    = row_annot,
+  annotation_col    = col_annot,
+  annotation_colors = c(annot_row_colors, annot_col_colors),
+  cutree_rows       = 5,
+  border_color      = NA,
+  main = paste0("Top ", nrow(smooth_mat_scaled),
+                " Pseudotime-Associated Genes\nLineage 1: Differentiation"),
+  fontsize          = 9,
+  filename          = "heatmap_top200_lineage1.pdf",
+  width             = 10,
+  height            = 12
+)
+
+# show the heatmap
+pheatmap(
+  smooth_mat_scaled,
+  color             = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows      = TRUE,
+  cluster_cols      = FALSE,
+  show_rownames     = FALSE,
+  show_colnames     = FALSE,
+  annotation_row    = row_annot,
+  annotation_col    = col_annot,
+  annotation_colors = c(annot_row_colors, annot_col_colors),
+  cutree_rows       = 5,
+  border_color      = NA,
+)
+```
+Extract the top 200 genes in a table:
+```{r}
+top200_genes <- rownames(assoc_res)[1:200]
+genes_for_table <- unique(c(top200_genes, genes_of_interest))
+
+# extract statistical results
+heatmap_gene_stats <- assoc_res[genes_for_table, ]
+
+# helper col for csv format
+heatmap_gene_stats$Gene_Class <- ifelse(
+  rownames(heatmap_gene_stats) %in% genes_of_interest, 
+  "Target / Marker", 
+  "Top 200 Dynamic"
+)
+
+# sort by wald statistic
+heatmap_gene_stats <- heatmap_gene_stats[order(heatmap_gene_stats$waldStat, decreasing = TRUE), ]
+
+# save to csv
+write.csv(heatmap_gene_stats, file = "top_200_genes.csv", row.names = TRUE)
+
+print(head(heatmap_gene_stats, 200))
+```
+
+Plot only the 6 genes we are interested in the heatmap:
+```{r}
+res <- 150  # adjust resolution
+genes_of_interest <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+
+# predict relatedness on just the genes of interest
+smooth_6 <- do.call(rbind, lapply(genes_of_interest, function(g) {
+  pred    <- predictSmooth(sce_ts, gene = g, nPoints = res, tidy = TRUE)
+  pred_l1 <- pred$yhat[pred$lineage == 1 | pred$lineage == "1"]
+    
+  if (length(pred_l1) == res) pred_l1 else rep(NA_real_, res)
+}))
+rownames(smooth_6) <- genes_of_interest
+
+# assign column names for annotation
+colnames(smooth_6) <- paste0("pt_", seq_len(res))
+
+# z-score of gene across pseudotime
+smooth_6_scaled <- t(scale(t(smooth_6)))
+
+# clamp extreme values so the color scale doesn't get washed out via 2.5 sd
+smooth_6_scaled <- pmin(pmax(smooth_6_scaled, -2.5), 2.5)
+
+# annotate row colors
+row_ann_6 <- data.frame(
+  row.names = rownames(smooth_6_scaled),
+  Gene      = rownames(smooth_6_scaled) 
+)
+
+# Set the hex colors for each individual gene (using your multi-plot colors)
+ann_row_colors_6 <- list(
+  Gene = c("Pax7"  = "#1A5276", 
+           "Myf5"  = "#2E86C1", 
+           "Myod1" = "#28B463", 
+           "Myog"  = "#1E8449", 
+           "Sepn1" = "#C0392B", 
+           "Ell2"  = "#E74C3C")
+)
+
+# establish pseudotime gradient
+pt_seq_6  <- seq(0, 1, length.out = res)
+col_ann_6 <- data.frame(row.names = colnames(smooth_6_scaled), Pseudotime = pt_seq_6)
+ann_col_colors_6 <- list(Pseudotime = viridis(100, option = "plasma"))
+
+# plot heatmap
+pheatmap(
+  smooth_6_scaled,
+  color             = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows      = FALSE,   
+  cluster_cols      = FALSE,
+  show_rownames     = FALSE,  
+  show_colnames     = FALSE,
+  fontsize_row      = 12,
+  annotation_row    = row_ann_6,
+  annotation_col    = col_ann_6,
+  annotation_colors = c(ann_row_colors_6, ann_col_colors_6),
+  cellheight        = 45,
+  border_color      = NA,
+)
+```
+This is confusing because it shows that Sepn1 has its highest expression later on, where in the heatmap above we don't see that as the case. I would expect Sepn1 to have mid-level expression somewhat earlier on. For visualization, if we just exclude that last 5% of pseudotime this is what it would look like:
+```{r}
+res <- 150  # adjust resolution
+genes_of_interest <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+
+# predict relatedness on just the genes of interest
+smooth_6 <- do.call(rbind, lapply(genes_of_interest, function(g) {
+  pred    <- predictSmooth(sce_ts, gene = g, nPoints = res, tidy = TRUE)
+  pred_l1 <- pred$yhat[pred$lineage == 1 | pred$lineage == "1"]
+    
+  if (length(pred_l1) == res) pred_l1 else rep(NA_real_, res)
+}))
+rownames(smooth_6) <- genes_of_interest
+
+# assign column names for annotation
+colnames(smooth_6) <- paste0("pt_", seq_len(res))
+
+# cut out last bit for visualization
+trim_cutoff <- floor(res * 0.85) 
+smooth_6_trimmed <- smooth_6[, 1:trim_cutoff, drop = FALSE] 
+
+# z-score of gene across pseudotime
+smooth_6_scaled <- t(scale(t(smooth_6_trimmed)))
+
+# clamp extreme values so the color scale doesn't get washed out via 2.5 sd
+smooth_6_scaled <- pmin(pmax(smooth_6_scaled, -2.5), 2.5)
+
+# annotate row colors
+row_ann_6 <- data.frame(
+  row.names = rownames(smooth_6_scaled),
+  Gene      = rownames(smooth_6_scaled) 
+)
+
+# Set the hex colors for each individual gene (using your multi-plot colors)
+ann_row_colors_6 <- list(
+  Gene = c("Pax7"  = "#1A5276", 
+           "Myf5"  = "#2E86C1", 
+           "Myod1" = "#28B463", 
+           "Myog"  = "#1E8449", 
+           "Sepn1" = "#C0392B", 
+           "Ell2"  = "#E74C3C")
+)
+
+# establish pseudotime gradient
+pt_seq_6  <- seq(0, 0.85, length.out = trim_cutoff) # Max out at 0.90
+col_ann_6 <- data.frame(row.names = colnames(smooth_6_scaled), Pseudotime = pt_seq_6)
+ann_col_colors_6 <- list(Pseudotime = viridis(100, option = "plasma"))
+
+# plot heatmap
+pheatmap(
+  smooth_6_scaled,
+  color             = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows      = FALSE,   
+  cluster_cols      = FALSE,
+  show_rownames     = FALSE,  
+  show_colnames     = FALSE,
+  fontsize_row      = 12,
+  annotation_row    = row_ann_6,
+  annotation_col    = col_ann_6,
+  annotation_colors = c(ann_row_colors_6, ann_col_colors_6),
+  cellheight        = 45,
+  border_color      = NA,
+)
+```
+While this isn't perfect I would say it helps us at least helps us view mid-level expression across pseudotime. We can see that the mid-level expression is before Myod1 and Myog expression and that also Ell2 is being expressed slighly before Sepn1.
+
+Plot the tradeSeq analysis again
+```{r}
+# Do the same thing but show a smoothed lineage line over it
+plot_list_raw <- list()
+plot_list_smooth <- list()
+
+for (gene in rownames(counts_targets)) {
+
+  # log-normalize expression for plotting
+  raw_expr <- log1p(as.numeric(counts_targets[gene, ]))
+
+  # use lineage 1 pseudotime as the x-axis for each cell
+  # cells not on a lineage (NA) are assigned via their dominant lineage column
+  cell_pt <- ifelse(!is.na(pt_matrix[, 1]), pt_matrix[, 1], pt_matrix[, 2])
+
+  cell_df <- data.frame(
+    pseudotime = cell_pt,
+    expression = raw_expr,
+    lineage    = as.character(dominant_lineage)
+  )
+
+  # get the fitted smooth from tradeSeq for each lineage
+  smoother_df <- do.call(rbind, lapply(seq_len(n_lineages), function(i) {
+    pred      <- predictSmooth(sce_ts, gene = gene, nPoints = 100, tidy = TRUE)
+    sub       <- pred[pred$lineage == i, ]
+    sub$lineage <- as.character(i)
+    sub
+  }))
+  smoother_df$yhat_log <- log1p(smoother_df$yhat)
+
+  # base plot
+  p_raw <- ggplot() +
+    geom_point(data = cell_df,
+               aes(x = pseudotime, y = expression, colour = lineage),
+               size = 0.6, alpha = 0.35) +
+    scale_colour_manual(
+      values = lineage_colors_ts,
+      labels = c("1" = "Lineage 1 (differentiation)",
+                 "2" = "Lineage 2 (self-renewal)"),
+      name   = NULL
+    ) +
+    ggtitle(gene) +
+    theme_classic() +
+    theme(
+      plot.title      = element_text(face = "bold", hjust = 0.5),
+      legend.position = "bottom"
+    ) +
+    ylab("log(count + 1)") +
+    xlab("Pseudotime")
+
+  # smoothed plot
+  # we can just add the geom_line on top of our already built p_raw
+  p_smooth <- p_raw +
+    geom_line(data = smoother_df,
+              aes(x = time, y = yhat_log, colour = lineage),
+              linewidth = 1.2)
+
+  # save to respective lists
+  plot_list_raw[[gene]] <- p_raw
+  plot_list_smooth[[gene]] <- p_smooth
+}
+
+final_figure_smooth <- plot_grid(plotlist = plot_list_smooth, ncol = 2)
+print(final_figure_smooth)
+```
+```{r}
+gene <- "Sepn1"
+
+# log-normalize expression for plotting
+raw_expr <- log1p(as.numeric(counts_targets[gene, ]))
+
+# use lineage 1 pseudotime as the x-axis for each cell
+# cells not on a lineage (NA) are assigned via their dominant lineage column
+cell_pt <- ifelse(!is.na(pt_matrix[, 1]), pt_matrix[, 1], pt_matrix[, 2])
+
+cell_df <- data.frame(
+  pseudotime = cell_pt,
+  expression = raw_expr,
+  lineage    = as.character(dominant_lineage)
+)
+
+# get the fitted smooth from tradeSeq for each lineage
+smoother_df <- do.call(rbind, lapply(seq_len(n_lineages), function(i) {
+  pred      <- predictSmooth(sce_ts, gene = gene, nPoints = 100, tidy = TRUE)
+  sub       <- pred[pred$lineage == i, ]
+  sub$lineage <- as.character(i)
+  sub
+}))
+smoother_df$yhat_log <- log1p(smoother_df$yhat)
+
+# base plot
+p_raw <- ggplot() +
+  geom_point(data = cell_df,
+             aes(x = pseudotime, y = expression, colour = lineage),
+             size = 0.6, alpha = 0.35) +
+  scale_colour_manual(
+    values = lineage_colors_ts,
+    labels = c("1" = "Lineage 1 (differentiation)",
+               "2" = "Lineage 2 (self-renewal)"),
+    name   = NULL
+  ) +
+  ggtitle(gene) +
+  theme_classic() +
+  theme(
+    plot.title      = element_text(face = "bold", hjust = 0.5),
+    legend.position = "bottom"
+  ) +
+  ylab("log(count + 1)") +
+  xlab("Pseudotime")
+
+# smoothed plot
+# we can just add the geom_line on top of our already built p_raw
+p_smooth <- p_raw +
+  geom_line(data = smoother_df,
+            aes(x = time, y = yhat_log, colour = lineage),
+            linewidth = 1.2)
+
+print(p_smooth)
+```
+
+The next thing we want to do in this analysis is look at Sepn1 by breaking up low expression versus non-low expression via a threshold
+```{r}
+gene <- "Sepn1"
+
+# set value to match curvy nature of the plots. 
+loess_span <- 0.7
+
+raw_expr <- log1p(as.numeric(counts_targets[gene, ]))
+
+cell_pt <- ifelse(!is.na(pt_matrix[, 1]), pt_matrix[, 1], pt_matrix[, 2])
+
+cell_df <- data.frame(
+  pseudotime = cell_pt,
+  expression = raw_expr,
+  lineage    = as.character(dominant_lineage)
+)
+
+# apply threshold
+threshold <- 0.5
+cell_df_high <- cell_df[cell_df$expression >  threshold, ]
+cell_df_low  <- cell_df[cell_df$expression <= threshold, ]
+```
+```{r}
+# Build high expression plot
+p_high <- ggplot(cell_df_high, aes(x = pseudotime, y = expression, colour = lineage)) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  # use ggplot native smoother
+  # we don't have enough datapoints to run fitGAM and generate smooth curve that way
+  geom_smooth(method = "loess", span = loess_span, se = FALSE, linewidth = 1.2) +
+  scale_colour_manual(
+    values = lineage_colors_ts,
+    labels = c("1" = "Lineage 1",
+               "2" = "Lineage 2"),
+    name   = NULL
+  ) +
+  theme_classic() +
+  ylab("log(count + 1)") +
+  xlab("Pseudotime")
+
+# Build low expression plot
+p_low <- ggplot(cell_df_low, aes(x = pseudotime, y = expression, colour = lineage)) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  # use ggplot native smoother
+  # we don't have enough datapoints to run fitGAM and generate smooth curve that way
+  geom_smooth(method = "loess", span = loess_span, se = FALSE, linewidth = 1.2) +
+  scale_colour_manual(
+    values = lineage_colors_ts,
+    labels = c("1" = "Lineage 1",
+               "2" = "Lineage 2"),
+    name   = NULL
+  ) +
+  theme_classic() +
+  ylab("log(count + 1)") +
+  xlab("Pseudotime")
+
+# display plots
+print(p_high)
+print(p_low)
+```
+We can see now that lineage 1 has a bump in Sepn1 expression early in pseudotime, and that lineage 2 has rising Sepn1 expression later on in pseudotime.
+
+Copy same analysis for Ell2:
+```{r}
+gene <- "Ell2"
+
+# log-normalize expression for plotting
+raw_expr <- log1p(as.numeric(counts_targets[gene, ]))
+
+# use lineage 1 pseudotime as the x-axis for each cell
+# cells not on a lineage (NA) are assigned via their dominant lineage column
+cell_pt <- ifelse(!is.na(pt_matrix[, 1]), pt_matrix[, 1], pt_matrix[, 2])
+
+cell_df <- data.frame(
+  pseudotime = cell_pt,
+  expression = raw_expr,
+  lineage    = as.character(dominant_lineage)
+)
+
+# get the fitted smooth from tradeSeq for each lineage
+smoother_df <- do.call(rbind, lapply(seq_len(n_lineages), function(i) {
+  pred      <- predictSmooth(sce_ts, gene = gene, nPoints = 100, tidy = TRUE)
+  sub       <- pred[pred$lineage == i, ]
+  sub$lineage <- as.character(i)
+  sub
+}))
+smoother_df$yhat_log <- log1p(smoother_df$yhat)
+
+# base plot
+p_raw <- ggplot() +
+  geom_point(data = cell_df,
+             aes(x = pseudotime, y = expression, colour = lineage),
+             size = 0.6, alpha = 0.35) +
+  scale_colour_manual(
+    values = lineage_colors_ts,
+    labels = c("1" = "Lineage 1 (differentiation)",
+               "2" = "Lineage 2 (self-renewal)"),
+    name   = NULL
+  ) +
+  ggtitle(gene) +
+  theme_classic() +
+  theme(
+    plot.title      = element_text(face = "bold", hjust = 0.5),
+    legend.position = "bottom"
+  ) +
+  ylab("log(count + 1)") +
+  xlab("Pseudotime")
+
+# smoothed plot
+# we can just add the geom_line on top of our already built p_raw
+p_smooth <- p_raw +
+  geom_line(data = smoother_df,
+            aes(x = time, y = yhat_log, colour = lineage),
+            linewidth = 1.2)
+
+print(p_smooth)
+```
+
+```{r}
+gene <- "Ell2"
+
+# set value to match curvy nature of the plots. 
+loess_span <- 0.7
+
+raw_expr <- log1p(as.numeric(counts_targets[gene, ]))
+
+# Use lineage 1 pseudotime as the primary axis
+cell_pt <- ifelse(!is.na(pt_matrix[, 1]), pt_matrix[, 1], pt_matrix[, 2])
+
+# Build base dataframe with ALL cells
+cell_df <- data.frame(
+  pseudotime = cell_pt,
+  expression = raw_expr,
+  lineage    = as.character(dominant_lineage)
+)
+
+# Apply threshold
+threshold <- 0.5
+cell_df_high <- cell_df[cell_df$expression >  threshold, ]
+cell_df_low  <- cell_df[cell_df$expression <= threshold, ]
+```
+```{r}
+# Build high expression plot
+p_high <- ggplot(cell_df_high, aes(x = pseudotime, y = expression, colour = lineage)) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  # use ggplot native smoother
+  geom_smooth(method = "loess", span = loess_span, se = FALSE, linewidth = 1.2) +
+  scale_colour_manual(
+    values = lineage_colors_ts,
+    labels = c("1" = "Lineage 1", "2" = "Lineage 2"),
+    name   = NULL
+  ) +
+  # Keep x-axis scale consistent
+  coord_cartesian(xlim = c(0, max(cell_df$pseudotime, na.rm = TRUE))) +
+  theme_classic() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5), legend.position = "none") +
+  ylab("log(count + 1)") + xlab("Pseudotime")
+
+# Build low expression plot
+p_low <- ggplot(cell_df_low, aes(x = pseudotime, y = expression, colour = lineage)) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  # use ggplot native smoother
+  geom_smooth(method = "loess", span = loess_span, se = FALSE, linewidth = 1.2) +
+  scale_colour_manual(
+    values = lineage_colors_ts,
+    labels = c("1" = "Lineage 1", "2" = "Lineage 2"),
+    name   = NULL
+  ) +
+  # Keep x-axis scale consistent
+  coord_cartesian(xlim = c(0, max(cell_df$pseudotime, na.rm = TRUE))) +
+  theme_classic() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5), legend.position = "bottom") +
+  ylab("log(count + 1)") + xlab("Pseudotime")
+
+# display plots
+print(p_high)
+print(p_low)
+```
+This is interesting, we see a more emphasized trend of Ell2 expression dipping down and then rising later in pseudotime. 
+
+We cannot run earlyDETest on just the subset of data we have split via threshold b/c it requires fitGAM and we don't have enough data for seperate fitGAM. This is the code from last tme:
+```{r}
+# extract knot positions so we can label them on plots
+knot_pos <- S4Vectors::metadata(sce_ts_full)$tradeSeq$knots
+
+# run earlyDETest comparing knots 1 and 3 (early window (0-8s))
+# this tests whether expression changes significantly in the early trajectory window.
+early_res <- earlyDETest(sce_ts_full, knots = c(1, 2))
+early_res$gene <- rownames(early_res)
+early_res <- early_res[order(early_res$waldStat, decreasing = TRUE), ]
+n_early_genes <- nrow(early_res)
+
+
+cat(sprintf("%-12s | %6s | %7s | %8s | %12s | %s\n",
+            "Gene", "Rank", "/ Total", "Top %", "Wald", "p-value"))
+cat(strrep("-", 68), "\n")
+
+for (g in genes_of_interest) {
+  if (g %in% rownames(early_res)) {
+    rank  <- match(g, rownames(early_res))
+    pct   <- round(100 * (1 - rank / n_early_genes), 1)
+    wald  <- round(early_res[g, "waldStat"], 2)
+    pval  <- early_res[g, "pvalue"]
+    sig   <- dplyr::case_when(
+      pval < 0.001 ~ "***",
+      pval < 0.01  ~ "** ",
+      pval < 0.05  ~ "*  ",
+      TRUE         ~ "ns "
+    )
+    pval_str <- ifelse(pval < 0.001, "< 0.001", sprintf("= %.4f", pval))
+    cat(sprintf("%-12s | %6d | %7d | %7.1f%% | %12.2f | p %s %s\n",
+                g, rank, n_early_genes, pct, wald, pval_str, sig))
+  } 
+}
+```
+

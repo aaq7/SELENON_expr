@@ -1,0 +1,613 @@
+---
+title: "Co_expression_pathway"
+output: html_document
+date: "2026-06-06"
+---
+
+Now that we have finished looking at the trajectory analysis of things, we need to find out what genes are being differentially expressed along the trajectory. 
+- This workflow follows the tutorial which shows how to do tradeSeq from monocle3: https://s3.jcloud.sjtu.edu.cn/899a892efef34b1b944a19981040f55b-oss01/bioconductor/3.11/bioc/vignettes/tradeSeq/inst/doc/Monocle.html
+
+We need to first load the seurat object and the monocle3 object we have been working with. 
+```{r}
+# load required libraries
+library(monocle3)
+library(Seurat) # We need to adjust Seurat obj for the monocle3 package
+library(dplyr)
+library(ggplot2)
+
+# load .rds file
+so_sat <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/so_sat.rds')
+
+# fit it for clustering and trajectory analysis
+so_sat <- NormalizeData(so_sat)
+so_sat <- FindVariableFeatures(so_sat, nfeatures = 2000) # look into this
+
+# this is required or else R throws an error: No layer matching pattern 'scale.data' not found. Please run ScaleData and retry
+so_sat <- ScaleData(so_sat)
+
+so_sat <- RunPCA(so_sat)
+
+# get the raw RNA counts matrix
+expression_matrix <- GetAssayData(so_sat, assay = 'RNA', layer = 'counts')
+
+# get the cell metadata 
+# labels of the cells (timepoints, which cluster, experimental information)
+cell_metadata <- so_sat@meta.data
+
+# monocle3 strictly requires a gene annotation dataframe with a 'gene_short_name' column
+gene_annotation <- data.frame(gene_short_name = rownames(expression_matrix), row.names = rownames(expression_matrix))
+
+# build the monocle3 object
+cds <- new_cell_data_set(expression_matrix, cell_metadata = cell_metadata, gene_metadata = gene_annotation)
+
+# change the num_dim based on elbow plot
+# the clustering is actually very sensitive to num_dim... we need to be careful with our selection
+cds <- preprocess_cds(cds, num_dim = 24)
+
+# reduce dimensionality
+cds <- reduce_dimension(cds)
+
+# cluster the cells
+cds <- cluster_cells(cds)
+
+cds <- learn_graph(cds, use_partition = FALSE)
+starting_cells <- names(clusters(cds)[clusters(cds) == "3"])
+cds <- order_cells(cds, root_cells = starting_cells)
+```
+
+Extract our data from the monocle3 object so that we can feed it into tradeSeq
+```{r}
+# load required libraries
+library(tradeSeq)
+library(SingleCellExperiment)
+library(magrittr)
+library(igraph)
+
+# extract the pseudotime
+p_time <- pseudotime(cds, reduction_method = "UMAP")
+
+# focus only on cells that are not infinite
+valid_cells <- which(is.finite(p_time))
+
+# subset the cds to only have cells that are finite
+cds2 <- cds[, valid_cells]
+
+# get the raw counts matrix
+counts <- exprs(cds2)
+```
+Extracting the cell weights for tradeSeq
+```{r}
+# find all the cells that are close to the starting point
+mst <- principal_graph(cds2)$UMAP
+
+# get the closest vertice for every cell
+y_to_cells <- principal_graph_aux(cds2)$UMAP$pr_graph_cell_proj_closest_vertex %>%
+  as.data.frame() %>%
+  dplyr::mutate(cells = rownames(.)) %>%
+  dplyr::rename("Y" = V1)
+
+# get the root vertex 
+root <- cds2@principal_graph_aux$UMAP$root_pr_nodes
+
+# get the other endpoints
+endpoints <- names(which(igraph::degree(mst) == 1))
+endpoints <- endpoints[!endpoints %in% root]
+
+# for each endpoint
+cellWeights <- lapply(endpoints, function(endpoint) {
+  # find the shortest path in the graph between the root and this endpoint
+  path <- igraph::shortest_paths(mst, root, endpoint)$vpath[[1]]
+  path <- as.character(path)
+  
+  # find which cells map to vertices along this specific path
+  df <- y_to_cells %>%
+    dplyr::filter(Y %in% path)
+  df <- data.frame(weights = as.numeric(colnames(cds2) %in% df$cells))
+  colnames(df) <- endpoint
+  return(df)
+}) %>% bind_cols() 
+rownames(cellWeights) <- colnames(cds2)
+
+# create a matrix where the pseudotime vector is duplicated for each lineage
+pseudotime_matrix <- matrix(pseudotime(cds2), 
+                            ncol = ncol(cellWeights),
+                            nrow = ncol(cds2), 
+                            byrow = FALSE)
+
+rownames(pseudotime_matrix) <- colnames(cds2)
+```
+
+i am truing to speed up tradeSeq processing...
+```{r}
+library(BiocParallel)
+library(tradeSeq)
+
+# Calculate the variance for every gene across your cells
+gene_variances <- apply(exprs(cds2), 1, var)
+
+# Grab the 2000 genes with the most variance
+top_2000_genes <- names(sort(gene_variances, decreasing = TRUE)[1:200])
+
+# Subset counts matrix to only include these 200 genes
+counts_optimized <- counts[top_2000_genes, ]
+print(paste("Running tradeSeq on only", nrow(counts_optimized), "genes!"))
+
+# run the fitGAM on 2000 genes instead of 15000
+set.seed(42)
+sce <- fitGAM(counts = counts_optimized,
+              pseudotime = pseudotime_matrix,
+              cellWeights = as.matrix(cellWeights),
+              nknots = 5,          
+              verbose = TRUE,
+              BPPARAM = safe_mac_cores)
+
+saveRDS(sce, file = "tradeseq_optimized_results.rds")
+```
+do not run this for now
+```{r}
+keep_genes <- rowSums(counts > 0) >= 10
+counts_filtered <- counts[keep_genes, ]
+
+print(paste("Running tradeSeq on", nrow(counts_filtered), "highly expressed genes..."))
+
+# 2. Run fitGAM safely on a single core
+set.seed(42)
+sce <- fitGAM(counts = counts_filtered,
+              pseudotime = pseudotime_matrix,
+              cellWeights = as.matrix(cellWeights),
+              nknots = 20, 
+              verbose = TRUE) 
+              # Notice we removed the BPPARAM line!
+
+```
+
+do not run this for now
+```{r}
+cloud_data <- list(
+  counts = counts_filtered,
+  pseudotime = pseudotime_matrix,
+  weights = as.matrix(cellWeights)
+)
+
+# Save it to your computer (check your working directory to see where it saves!)
+saveRDS(cloud_data, file = "data_for_colab.rds")
+```
+
+Run the Association Test
+```{r}
+assoRes <- associationTest(sce)
+assoRes
+```
+b Two-dimensional representation of a subset of the data using UMAP. The myeloid trajectory inferred by slingshot is displayed. The UMAP dimensionality reduction method better captures the smooth differentiation process than ICA.
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(monocle3)
+library(igraph)
+
+# Extract the UMAP coordinates of our existinc clusters and the UMAP col name 
+umap_coords <- as.data.frame(reducedDims(cds2)$UMAP)
+colnames(umap_coords) <- c("UMAP1", "UMAP2")
+umap_coords$cluster <- as.character(monocle3::clusters(cds2)[rownames(umap_coords)])
+
+# Extract the principle graph backbone, this defines the possible lineages
+mst <- principal_graph(cds2)$UMAP
+dp_mst <- cds2@principal_graph_aux$UMAP$dp_mst
+
+# Get the nodes from the principle graph 
+vertex_positions <- as.data.frame(t(as.matrix(dp_mst)))
+colnames(vertex_positions) <- c("UMAP1", "UMAP2")
+vertex_positions$node <- rownames(vertex_positions)
+
+# Join the nodes together by drawing edges
+edge_list <- igraph::as_data_frame(mst, what = "edges")
+edge_list <- edge_list %>%
+  left_join(vertex_positions %>% rename(x_start = UMAP1, y_start = UMAP2),
+            by = c("from" = "node")) %>%
+  left_join(vertex_positions %>% rename(x_end = UMAP1, y_end = UMAP2),
+            by = c("to" = "node"))
+
+# Tag the root-edge lineages
+root <- cds2@principal_graph_aux$UMAP$root_pr_nodes[1]
+endpoints <- names(which(igraph::degree(mst) == 1))
+endpoints <- endpoints[endpoints != root]
+
+edge_list$lineage <- NA_character_
+
+# Fill in the rest of the nodes
+for (i in seq_along(endpoints)) {
+  path <- igraph::shortest_paths(mst, root, endpoints[i])$vpath[[1]]
+  path_names <- igraph::V(mst)$name[path]
+  mask <- edge_list$from %in% path_names & edge_list$to %in% path_names
+  edge_list$lineage[mask & is.na(edge_list$lineage)] <- paste("Lineage", i)
+}
+# Any untagged edges (shouldn't happen) fall back to Backbone
+edge_list$lineage[is.na(edge_list$lineage)] <- "Backbone"
+
+# Build a spectral color pallet
+lineage_names <- paste("Lineage", seq_along(endpoints))
+spectral_colors <- colorRampPalette(RColorBrewer::brewer.pal(11, "Spectral"))(length(endpoints))
+
+# Color in the lineages by spectral pallet
+lineage_colors <- setNames(spectral_colors, lineage_names)
+
+# Color in the clusters according to their original colors from earlier
+n_clusters <- length(unique(umap_coords$cluster))
+cluster_colors <- setNames(
+  scales::hue_pal()(n_clusters),
+  sort(unique(umap_coords$cluster))
+)
+all_colors <- c(cluster_colors, lineage_colors, Backbone = "gray60")
+
+# Plot everything out 
+plot_b <- ggplot() +
+  geom_point(data = umap_coords,
+             aes(x = UMAP1, y = UMAP2, colour = cluster),
+             size = 0.4, alpha = 0.5) +
+  geom_segment(data = edge_list,
+               aes(x = x_start, y = y_start,
+                   xend = x_end, yend = y_end,
+                   colour = lineage),
+               linewidth = 1.2) +
+  scale_colour_manual(values = all_colors,
+                      breaks = lineage_names,   
+                      name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 3, linewidth = 2))) +
+  theme_classic() +
+  labs(x = "UMAP1", y = "UMAP2")
+
+print(plot_b)
+```
+This is the first plot we need to make for our analysis, because it shows us what these "lineages" are. Essentially, the lineage is a path that derives from that skeleton we made earlier. Here, we can see that there are 7 distinct lineages, although some more important than others. The lineages we are interested may actually be a combination of things. For example, the self-renewal lineages could be lineage 6 + 1 + 2 + 3 + 5 and the differntiation lineage can be lineage 6 + 1 + 7. 
+
+c. Estimated smoothers for the top six genes identified by the tradeSeq patternTest procedure on the trajectory from (b).
+```{r}
+library(tradeSeq)
+library(ggplot2)
+library(cowplot)
+
+# Filter before patternTest (remove mitochondrial and ribosomal genes)
+genes_to_exclude <- grep("^Rps|^Rpl|^mt-", rownames(counts_optimized), value = TRUE)
+counts_for_test <- counts_optimized[!rownames(counts_optimized) %in% genes_to_exclude, ]
+
+# Run patternTest to find differntially expressed genes
+patternRes <- patternTest(sce)
+oPat       <- order(patternRes$waldStat, decreasing = TRUE)
+
+spectral_colors <- colorRampPalette(RColorBrewer::brewer.pal(11, "Spectral"))(ncol(cellWeights))
+n_lin <- ncol(cellWeights)
+
+# Assign each cell to its dominant lineage based on highest weight
+dominant_lineage <- as.character(apply(as.matrix(cellWeights), 1, which.max))
+
+# Cell-level pseudotime (same across all lineage columns)
+cell_pseudotime <- pseudotime_matrix[, 1]
+
+plot_list <- list()
+for (gene in top_6_genes) {
+  
+  # Raw log-normalized expression for this gene
+  raw_expr <- log1p(as.numeric(counts_optimized[gene, names(cell_pseudotime)]))
+  
+  cell_df <- data.frame(
+    pseudotime  = cell_pseudotime,
+    expression  = raw_expr,
+    lineage     = dominant_lineage
+  )
+  
+  # Smoothed curves via predictSmooth — one block per lineage
+  smoother_df <- do.call(rbind, lapply(seq_len(n_lin), function(i) {
+    pred <- predictSmooth(sce, gene = gene, nPoints = 100, tidy = TRUE)
+    sub  <- pred[pred$lineage == i, ]
+    sub$lineage <- as.character(i)
+    sub
+  }))
+  smoother_df$yhat_log <- log1p(smoother_df$yhat)
+  
+  p <- ggplot() +
+    geom_point(data = cell_df,
+               aes(x = pseudotime, y = expression, colour = lineage),
+               size = 0.6, alpha = 0.35) +
+    geom_line(data = smoother_df,
+              aes(x = time, y = yhat_log, colour = lineage),
+              linewidth = 1.1) +
+    scale_colour_manual(
+      values = setNames(spectral_colors, as.character(seq_len(n_lin)))
+    ) +
+    ggtitle(gene) +
+    theme_classic() +
+    theme(
+      plot.title       = element_text(face = "bold", hjust = 0.5),
+      legend.position  = "none"
+    ) +
+    ylab("log(count + 1)") +
+    xlab("Pseudotime")
+  
+  plot_list[[gene]] <- p
+}
+
+final_figure_c <- plot_grid(plotlist = plot_list, ncol = 2)
+print(final_figure_c)
+```
+Now we are plotting how the top 6 differential genes change over pseudotime in each lineage. So each color (plot and point) is a different lineage as described by above plot. It is hard to see what is happeneing here compared to other versions of this plot because we have so many lineages. However, one thing that stands out is that lineage 7 varies greatly in gene expression than the other genes, which happens to be the one lineage involved in differntiation rather than self-renewal. This shows a clear change in gene expression for differentiation.
+
+d Six clusters for the top 500 genes with different expression patterns between the two lineages (as identified by patternTest from tradeSeq).
+```{r}
+library(tradeSeq)
+library(ggplot2)
+library(cowplot)
+
+# Run a patternTest to genereate the top 500 genes we want to look at
+top_500_genes <- rownames(patternRes)[oPat][1:500]
+top_500_genes <- top_500_genes[top_500_genes %in% rownames(counts_optimized)]
+
+# Adjustable parameter for smoothing
+nPointsClus <- 20
+
+# Smooth out the data
+
+# Store a list for all the genes who could not pass the smoothing function
+yhat_list <- lapply(top_500_genes, function(gene) {
+  tryCatch({
+    sm <- predictSmooth(sce, gene = gene, nPoints = nPointsClus, tidy = FALSE)
+    as.numeric(sm)
+  }, error = function(e) NULL)
+})
+
+# Drop any genes that failed
+valid_idx   <- !sapply(yhat_list, is.null)
+yhat_matrix <- do.call(rbind, yhat_list[valid_idx])
+rownames(yhat_matrix) <- top_500_genes[valid_idx]
+
+# Scale the z-score of genes so that they are comparible
+yhat_scaled <- t(scale(t(yhat_matrix)))
+
+# We create clusters which kind of like group the trends we want to analyze
+set.seed(42)
+km <- kmeans(yhat_scaled, centers = 6, nstart = 25, iter.max = 100)
+clusterLabels <- km$cluster   
+
+# Plot each cluster
+n_lin          <- ncol(cellWeights)
+spectral_colors <- colorRampPalette(RColorBrewer::brewer.pal(11, "Spectral"))(n_lin)
+lineage_colors <- spectral_colors  # now one color per lineage
+names(lineage_colors) <- lineage_names
+
+# Store the resulting plots in a list
+cluster_plot_list <- list()
+
+for (xx in sort(unique(clusterLabels))) {
+  cId      <- which(clusterLabels == xx)
+  gene_ids <- names(cId)
+
+  # Build long data frame: nPoints per lineage, per gene
+  plot_data <- data.frame(
+    x       = rep(rep(seq_len(nPointsClus), n_lin), length(cId)),
+    y       = as.vector(t(yhat_scaled[gene_ids, , drop = FALSE])),
+    lineage = rep(rep(seq_len(n_lin) - 1, each = nPointsClus), length(cId)),
+    gene    = rep(gene_ids, each = nPointsClus * n_lin)
+  )
+
+  p <- ggplot(plot_data,
+              aes(x = x, y = y,
+                  group = interaction(gene, lineage),
+                  colour = as.character(lineage))) +
+    geom_line(linewidth = 0.5, alpha = 0.6) +
+    scale_colour_manual(
+        values = setNames(lineage_colors, as.character(seq_len(n_lin) - 1))
+    ) +
+    scale_x_continuous(
+      breaks = c(1, nPointsClus / 2, nPointsClus),
+      labels = c("0", "40", "80")
+    ) +
+    labs(title = paste0("Cluster ", xx),
+         x     = "Pseudotime",
+         y     = "Standardized log(count + 1)") +
+    theme_classic() +
+    theme(
+      plot.title      = element_text(hjust = 0.5, face = "bold"),
+      legend.position = "none"
+    )
+
+  cluster_plot_list[[paste0("Cluster_", xx)]] <- p
+}
+
+# Stitch the plots together
+final_figure_d <- plot_grid(plotlist = cluster_plot_list, ncol = 2)
+print(final_figure_d)
+```
+Okay, so basically what this is doing is that it clusters by genes that share a similar trajectory shape. We then take each of the 500 genes we looked at, and plot their trajectory for expression along pseudotime. So each line is a gene in this case (I think) and we are looking at how the trajectories can be grouped. One thing we can tell immediately is how the purple (differntiation) dominates. I think it could be useful to look at purple as differntiatin and everything else as self-renewal. 
+
+Now that we have ran everything once, we can try to see what it owuld look lke if we combined lineages to distinguish self-renewal versus differntiatin:
+```{r}
+n_lin <- ncol(cellWeights)
+
+# Create a named mapping vector
+lineage_group_map <- setNames(
+  ifelse(seq_len(n_lin) == 7, "Differentiation", "Self-Renewal"),
+  as.character(seq_len(n_lin))
+)
+
+# Two colors matching the reference figure style
+group_colors <- c("Self-Renewal" = "darkorange", "Differentiation" = "darkseagreen3")
+
+# Remap dominant lineage assignments to groups
+dominant_lineage <- as.character(apply(as.matrix(cellWeights), 1, which.max))
+dominant_group <- lineage_group_map[dominant_lineage]
+```
+
+fig c with self-renewal vs differntation grouping
+```{r}
+library(tradeSeq)
+library(ggplot2)
+library(cowplot)
+
+# Filter before patternTest (remove mitochondrial and ribosomal genes)
+genes_to_exclude <- grep("^Rps|^Rpl|^mt-", rownames(counts_optimized), value = TRUE)
+counts_for_test <- counts_optimized[!rownames(counts_optimized) %in% genes_to_exclude, ]
+
+# Run patternTest to find differntially expressed genes
+patternRes <- patternTest(sce)
+oPat       <- order(patternRes$waldStat, decreasing = TRUE)
+
+spectral_colors <- colorRampPalette(RColorBrewer::brewer.pal(11, "Spectral"))(ncol(cellWeights))
+n_lin <- ncol(cellWeights)
+
+# Assign each cell to its dominant lineage based on highest weight
+dominant_group <- as.character(apply(as.matrix(cellWeights), 1, which.max))
+
+# Cell-level pseudotime 
+cell_pseudotime <- pseudotime_matrix[, 1]
+
+group_colors <- c("Self-Renewal" = "darkorange", "Differentiation" = "darkseagreen3")
+
+plot_list <- list()
+for (gene in top_6_genes) {
+  
+  raw_expr <- log1p(as.numeric(counts_optimized[gene, names(cell_pseudotime)]))
+  
+  cell_df <- data.frame(
+    pseudotime = cell_pseudotime,
+    expression = raw_expr,
+    group      = dominant_group  # this should already be defined from earlier
+  )
+  
+  # More points = smoother average curve
+  pred_all <- predictSmooth(sce, gene = gene, nPoints = 500, tidy = TRUE)
+  pred_all$group <- ifelse(pred_all$lineage == 7, "Differentiation", "Self-Renewal")
+  
+  smoother_df <- pred_all %>%
+    group_by(group, time) %>%
+    summarise(yhat_log = log1p(mean(yhat)), .groups = "drop")
+  
+  p <- ggplot() +
+    geom_point(data = cell_df,
+               aes(x = pseudotime, y = expression, colour = group),
+               size = 0.6, alpha = 0.35) +
+    geom_line(data = smoother_df,
+              aes(x = time, y = yhat_log, colour = group),
+              linewidth = 1.2) +
+    scale_colour_manual(values = group_colors) +
+    ggtitle(gene) +
+    theme_classic() +
+    theme(
+      plot.title      = element_text(face = "bold", hjust = 0.5),
+      legend.position = "none"
+    ) +
+    ylab("log(count + 1)") +
+    xlab("Pseudotime")
+  
+  plot_list[[gene]] <- p
+}
+
+final_figure_c <- plot_grid(plotlist = plot_list, ncol = 2)
+print(final_figure_c)
+```
+fig d with self-renewal vs differentiation
+```{r}
+library(tradeSeq)
+library(ggplot2)
+library(cowplot)
+
+# Run a patternTest to genereate the top 500 genes we want to look at
+top_500_genes <- rownames(patternRes)[oPat][1:500]
+top_500_genes <- top_500_genes[top_500_genes %in% rownames(counts_optimized)]
+
+# Adjustable parameter for smoothing
+nPointsClus <- 20
+
+# Smooth out the data
+
+# Store a list for all the genes who could not pass the smoothing function
+yhat_list <- lapply(top_500_genes, function(gene) {
+  tryCatch({
+    sm <- predictSmooth(sce, gene = gene, nPoints = nPointsClus, tidy = FALSE)
+    as.numeric(sm)
+  }, error = function(e) NULL)
+})
+
+# Drop any genes that failed
+valid_idx   <- !sapply(yhat_list, is.null)
+yhat_matrix <- do.call(rbind, yhat_list[valid_idx])
+rownames(yhat_matrix) <- top_500_genes[valid_idx]
+
+# Scale the z-score of genes so that they are comparible
+yhat_scaled <- t(scale(t(yhat_matrix)))
+
+# We create clusters which kind of like group the trends we want to analyze
+set.seed(42)
+km <- kmeans(yhat_scaled, centers = 6, nstart = 25, iter.max = 100)
+clusterLabels <- km$cluster   
+
+# Plot each cluster
+n_lin          <- ncol(cellWeights)
+group_colors <- c("Self-Renewal" = "darkorange", "Differentiation" = "darkseagreen3")
+
+cluster_plot_list <- list()
+for (xx in sort(unique(clusterLabels))) {
+  cId      <- which(clusterLabels == xx)
+  gene_ids <- names(cId)
+  
+  # Build long dataframe same as before, but add group column
+  plot_data <- data.frame(
+    x       = rep(rep(seq_len(nPointsClus), n_lin), length(cId)),
+    y       = as.vector(t(yhat_scaled[gene_ids, , drop = FALSE])),
+    lineage = rep(rep(seq_len(n_lin), each = nPointsClus), length(cId)),
+    gene    = rep(gene_ids, each = nPointsClus * n_lin)
+  ) %>%
+    mutate(group = ifelse(lineage == 7, "Differentiation", "Self-Renewal"))
+  
+  p <- ggplot(plot_data,
+              aes(x = x, y = y,
+                  group = interaction(gene, lineage),
+                  colour = group)) +
+    geom_line(linewidth = 0.5, alpha = 0.6) +
+    scale_colour_manual(values = group_colors) +
+    scale_x_continuous(
+      breaks = c(1, nPointsClus / 2, nPointsClus),
+      labels = c("0", "40", "80")
+    ) +
+    labs(title = paste0("Cluster ", xx),
+         x     = "Pseudotime",
+         y     = "Standardized log(count + 1)") +
+    theme_classic() +
+    theme(
+      plot.title      = element_text(hjust = 0.5, face = "bold"),
+      legend.position = "none"
+    )
+  
+  cluster_plot_list[[paste0("Cluster_", xx)]] <- p
+}
+
+final_figure_d <- plot_grid(plotlist = cluster_plot_list, ncol = 2)
+print(final_figure_d)
+```
+Notes from meeting with Pam on June 10th:
+- redo the trajectory analysis with slingshot first 
+- then use slingshot to do the tradeSeq stuff, focusing only on genes of interest
+- once we have a good foundation, we can do deTest
+
+
+
+
+
+
+
+
+
+Notes from meeting with Pam on June 3rd:
+- We have done trajectory to show where selenon and ell2 are expressed
+- The next thing is to show where selenon goes up, what other genes also go up? Can we understand what selenon is doing? As well as Ell2?
+- This is what we will show through a co-expression analysis. Do other genes have similar expression patterns over time? 
+- But since we have a trajectory, many genes will similarlly go up or down, we need to remove the cofounding factor of a trajectory. 
+- I want to try and do this by using trajectory based data and then identifies which genes are differentially expressed within that trajectory 
+- It is not a targeted thing, it will just show us which genes are differentially expressed in the analysis to see the global changes and then we will look at genes were interested in
+- And this takes into account trajectory 
+- So in this paper they do the trajectory analysis and then we can see the lineage, and then they run tradeSeq on the pseudotime 
+- This gives us a list of genes that are differentially expressed across pseudotime. 
+- They also cluster the gene expression to seperate each cell type. 
+- cytoTRACE should also have an association test and early detest which tells you which genes are upregulated first, which can indicate us if its a transcription factor
+- in our case we think Ell2 is acting as a transcription enhancer. So, it would be great if we can detect Ell2 in early detest to show its upregulated first 
+- We can see what other transcription factors are being early expressed
+- Then eventually, when we have this pipeline setup we can run this in human cells and find where the lineage is cut. where is the defect. 

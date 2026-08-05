@@ -1,0 +1,343 @@
+---
+title: "human_cell_analysis2"
+output: html_document
+date: "2026-07-04"
+---
+
+The Seurat object is already annotated and labeled for me, i do not need to do pre-processing for cluster analysis
+
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+```
+Load the new human seurat object, it is a large file so this may take awhile
+
+```{r}
+human_data_path <- "/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/human.combined.final.annotated.250603 (1).rds"
+so_human <- readRDS(human_data_path)
+
+head(so_human@meta.data)
+```
+
+Now that we can see the column names, we can remove the cells with the disease
+```{r}
+# skm1/skm2 only exist in xlmtm - they're new cell types found in that disease
+table(so_human$condition)
+table(so_human$AAcelltype.orig, so_human$condition)
+```
+Initial plotting before anything happens
+```{r}
+# plot all the cells before subsetting, just for reference
+p_celltypes_all <- DimPlot(so_human, group.by = "AAcelltype.orig") 
+p_condition_all <- DimPlot(so_human, group.by = "condition") 
+
+p_celltypes_all
+p_condition_all
+```
+Remove the XLMTM cells
+```{r}
+# drop xlmtm
+excluded_disease <- "XLMTM"
+excluded_samples <- unique(
+  so_human@meta.data$sample[so_human@meta.data$condition == excluded_disease]
+)
+so_human <- subset(so_human, subset = condition != excluded_disease)
+
+# confirm skm1/skm2 are now zero
+table(so_human$AAcelltype.orig)
+```
+Plot the annotations to confirm removal of disease
+```{r}
+# use the existing annotation as the default identity for plotting/de later
+Idents(so_human) <- "AAcelltype.orig"
+
+p_celltypes <- DimPlot(so_human, group.by = "AAcelltype.orig")
+p_celltypes
+```
+Plot targeted gene expression so we can understand where generally our target genes are
+```{r}
+# perform a feature plot to see target gene expression patterns
+p_expr <- FeaturePlot(so_human, features = c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2"), order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+
+p_expr
+```
+
+```{r}
+#saveRDS(so_human, "so_human_healthy_annotated.rds")
+#rm(so_human); gc()
+```
+
+For trajectory analysis, we want to reover terminally differentiated cells (keep satellite cells, fusing cells, activated cells)
+```{r}
+#so_human <- readRDS("so_human_healthy_annotated.rds")
+
+musc_states <- c("MuSCs", "Fusing", "Activated")
+so_musc <- subset(so_human, subset = AAcelltype.orig %in% musc_states)
+
+table(so_musc$AAcelltype.orig)
+#saveRDS(so_musc, "so_human_musc_states.rds")
+```
+Next we want to see where the target genes are being expressed with respect to our overall clustering
+```{r}
+# get all of the cells
+umap_full <- Embeddings(so_human, reduction = "umap")
+df_full <- data.frame(
+  UMAP1 = umap_full[, 1],
+  UMAP2 = umap_full[, 2],
+  celltype = as.character(so_human$AAcelltype.orig)
+)
+df_full$highlight <- ifelse(df_full$celltype %in% musc_states, df_full$celltype, "Other")
+df_full$highlight <- factor(df_full$highlight, levels = c("Other", musc_states))
+
+# color all cells we are not interested in in grey, label the cells we are interested in looking at
+p_context <- ggplot() +
+  geom_point(data = subset(df_full, highlight == "Other"),
+             aes(UMAP1, UMAP2), color = "grey85", size = 0.4) +
+  geom_point(data = subset(df_full, highlight != "Other"),
+             aes(UMAP1, UMAP2, color = highlight), size = 0.8) +
+  scale_color_manual(values = c("MuSCs" = "#2E86C1", "Activated" = "#C0392B", "Fusing" = "#27AE60"),
+                      name = "cell type") +
+  labs(title = "MuSC + Activated +Fusing overlay") +
+  theme_classic()
+p_context
+```
+Now I want to see where for these cells there is expresion of each gene
+```{r}
+library(patchwork) 
+
+target_genes <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+
+expr_data <- as.data.frame(t(as.matrix(GetAssayData(so_human, assay = "RNA", layer = "data")[target_genes, ])))
+
+df_full_expr <- cbind(df_full, expr_data)
+
+plot_list <- list()
+
+# geneerate the plots one at a time and append to the list
+for(gene in target_genes) {
+  
+  p <- ggplot() +
+    # other cells
+    geom_point(data = subset(df_full_expr, highlight == "Other"),
+               aes(x = UMAP1, y = UMAP2), color = "grey85", size = 0.4) +
+               
+    # specified cells
+    geom_point(data = subset(df_full_expr, highlight != "Other"),
+               aes(x = UMAP1, y = UMAP2, color = .data[[gene]]), size = 0.8) +
+               
+    # apply spectral pallete for gene expression
+    scale_colour_distiller(palette = "Spectral", direction = -1, name = "Expr") +
+    
+    labs(title = paste(gene), x = "UMAP 1", y = "UMAP 2") +
+    theme_classic() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+    
+  plot_list[[gene]] <- p
+}
+
+# 3 col grid to match prev analysis
+final_expr_grid <- wrap_plots(plot_list, ncol = 3)
+final_expr_grid
+```
+
+Now that we see where the cells are, we want to conduct trajectory analysis on this subset of cells
+
+remove xlmtm, will also remove skm1 and skm2
+
+Run the pseudotime analysis
+```{r}
+library(SingleCellExperiment)
+library(slingshot)
+library(ggnewscale)
+
+musc_states <- c("MuSCs", "Fusing", "Activated")
+df_musc_full <- subset(df_full, celltype %in% musc_states)
+cells_to_keep <- rownames(so_human@meta.data)[so_human$AAcelltype.orig %in% musc_states]
+
+# need to convert data to SCE
+sce_global <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_human, assay = "RNA", layer = "counts")[, cells_to_keep]),
+  colData = DataFrame(celltype = df_musc_full$celltype)
+)
+
+reducedDims(sce_global)$UMAP <- as.matrix(df_musc_full[, c("UMAP1", "UMAP2")])
+
+# run pseudotime calculation via slingshot 
+sce_global <- slingshot(sce_global, 
+                        clusterLabels = sce_global$celltype, 
+                        reducedDim = "UMAP",
+                        start.clus = "MuSCs", 
+                        approx_points = 100)
+
+df_musc_full$pseudotime <- rowMeans(slingPseudotime(sce_global), na.rm = TRUE)
+
+# plot the other cells in grey, color our cells of interest in via pseudotime
+p_pseudotime_only <- ggplot() +
+  geom_point(data = subset(df_full, !(celltype %in% musc_states)),
+             aes(x = UMAP1, y = UMAP2), color = "grey85", size = 0.4) +
+  geom_point(data = df_musc_full,
+             aes(x = UMAP1, y = UMAP2, color = pseudotime), size = 0.8, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  labs(x = "UMAP 1", y = "UMAP 2") +
+  theme_classic()
+
+p_pseudotime_only
+```
+
+Now get the predicted lineage and overlay on our cell labels and pseudotime labeled plots
+```{r}
+# calculate the predicted lineage using slingCurves()
+curves_global <- slingCurves(sce_global, as.df = TRUE)
+dim_cols <- colnames(curves_global)[1:2]
+colnames(curves_global)[colnames(curves_global) == dim_cols[1]] <- "UMAP1"
+colnames(curves_global)[colnames(curves_global) == dim_cols[2]] <- "UMAP2"
+curves_global$lineage_label <- paste("Lineage", curves_global$Lineage)
+
+# plot the lineage over the cell type labeled 
+p_traj_celltype <- ggplot() +
+  geom_point(data = subset(df_full, !(celltype %in% musc_states)),
+             aes(x = UMAP1, y = UMAP2), color = "grey85", size = 0.4) +
+  geom_point(data = df_musc_full,
+             aes(x = UMAP1, y = UMAP2, color = celltype), size = 0.8, alpha = 0.85) +
+  scale_color_manual(values = c("MuSCs" = "#2E86C1", "Activated" = "#C0392B", "Fusing" = "#27AE60"),
+                     name = "Cell Type") +
+  
+  new_scale_color() + 
+  
+  geom_path(data = curves_global, 
+            aes(x = UMAP1, y = UMAP2, group = lineage_label, color = lineage_label), 
+            linewidth = 1.2) +
+  scale_color_manual(values = c("Lineage 1" = "black", "Lineage 2" = "darkred", "Lineage 3" = "darkblue"), 
+                     name = "Trajectory") +
+  labs(x = "UMAP 1", y = "UMAP 2") +
+  theme_classic()
+
+p_traj_celltype
+
+# plot the lineage over pseudotime cell labels
+p_traj_pseudotime <- p_pseudotime_only +
+  new_scale_color() +
+  geom_path(data = curves_global, 
+            aes(x = UMAP1, y = UMAP2, group = lineage_label, color = lineage_label), 
+            linewidth = 1.2) +
+  scale_color_manual(values = c("Lineage 1" = "black", "Lineage 2" = "darkred", "Lineage 3" = "darkblue"), 
+                     name = "Trajectory") +
+  labs(x = "UMAP 1", y = "UMAP 2")
+
+p_traj_pseudotime
+```
+
+Now that we have done this over the plot containing all cells, we can do it more specifically JUST on MUSC, FUSION, and ACTIVATED cells
+```{r}
+library(RColorBrewer)
+library(scales)
+
+#rm(so_human); gc()
+table(so_musc$AAcelltype.orig)
+```
+
+```{r}
+so_musc <- FindVariableFeatures(so_musc, nfeatures = 2000)
+so_musc <- ScaleData(so_musc)
+so_musc <- RunPCA(so_musc)
+```
+
+```{r}
+ElbowPlot(so_musc, ndims = 30)
+```
+
+Plot what this subset of data looks like on the UMAP
+```{r}
+# pick dims off the elbow plot 
+so_musc <- RunUMAP(so_musc, dims = 1:13)
+
+p_musc_check <- DimPlot(so_musc, group.by = "AAcelltype.orig") +
+  labs(title = "muscs + activated + fusing local umap")
+p_musc_check
+```
+
+View where the target genes are being expressed 
+```{r}
+library(patchwork)
+
+target_genes <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+
+expr_data_local <- as.data.frame(t(as.matrix(GetAssayData(so_musc, assay = "RNA", layer = "data")[target_genes, ])))
+
+umap_df_expr <- cbind(umap_df, expr_data_local)
+
+plot_list_local <- list()
+
+for(gene in target_genes) {
+  
+  p <- ggplot(umap_df_expr, aes(x = UMAP1, y = UMAP2, color = .data[[gene]])) +
+    geom_point(size = 0.8, alpha = 0.85) +
+    
+    scale_colour_distiller(palette = "Spectral", direction = -1, name = "Expr") +
+    
+    labs(title = gene, x = "UMAP 1", y = "UMAP 2") +
+    theme_classic() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5)) +
+    
+    coord_cartesian(xlim = c(-10, 10), ylim = c(-10, 10))
+    
+  plot_list_local[[gene]] <- p
+}
+
+local_expr_grid <- wrap_plots(plot_list_local, ncol = 3)
+local_expr_grid
+```
+
+Pseudotime analysis on subset
+```{r}
+# run slingshot to get pseudotime, do it only on subset of cells
+umap_embed <- Embeddings(so_musc, reduction = "umap")
+cluster_ids <- so_musc$AAcelltype.orig
+
+sce <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_musc, assay = "RNA", layer = "counts")),
+  colData = so_musc@meta.data
+)
+reducedDims(sce)$UMAP <- umap_embed
+
+sce <- slingshot(sce, clusterLabels = cluster_ids, reducedDim = "UMAP",
+                  start.clus = "MuSCs", approx_points = 100)
+
+pt_matrix <- slingPseudotime(sce)
+so_musc$pseudotime <- rowMeans(pt_matrix, na.rm = TRUE)
+```
+
+Plots 
+```{r}
+# 
+umap_df <- as.data.frame(umap_embed)
+colnames(umap_df) <- c("UMAP1", "UMAP2")
+umap_df$pseudotime <- so_musc$pseudotime
+umap_df$celltype <- as.character(cluster_ids)
+
+curves_raw <- slingCurves(sce, as.df = TRUE)
+dim_cols <- colnames(curves_raw)[1:2]
+colnames(curves_raw)[colnames(curves_raw) == dim_cols[1]] <- "UMAP1"
+colnames(curves_raw)[colnames(curves_raw) == dim_cols[2]] <- "UMAP2"
+curves_raw$lineage_label <- paste("Lineage", curves_raw$Lineage)
+
+# plot just the pseudotime labeled cells
+p_pt <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = pseudotime), size = 0.6, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+p_pt
+
+# plot the lineage over pseudotime and cell type 
+p_states <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = celltype), size = 0.6, alpha = 0.6) +
+  new_scale_color() +
+  geom_path(data = curves_raw, aes(UMAP1, UMAP2, group = lineage_label, color = lineage_label), linewidth = 1.2) +
+  labs(color = "lineage") +
+  theme_classic()
+p_states
+```
+
+

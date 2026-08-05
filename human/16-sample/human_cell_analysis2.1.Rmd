@@ -1,0 +1,169 @@
+---
+title: "human_cell_analysis2.2"
+output: html_document
+date: "2026-07-06"
+---
+
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+```
+
+Load the new human seurat object, it is a large file so this may take awhile
+```{r}
+human_data_path <- "/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/human.combined.final.annotated.250603 (1).rds"
+so_human <- readRDS(human_data_path)
+
+head(so_human@meta.data)
+
+# confirm our genes of interest exist under these exact symbols before anything else
+stopifnot(all(c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2") %in% rownames(so_human)))
+```
+
+Now that we can see the column names, we can find the cells with the disease
+```{r}
+# skm1/skm2 only exist in xlmtm - they're new cell types found in that disease
+table(so_human$condition)
+table(so_human$AAcelltype.orig, so_human$condition)
+```
+Initial plotting before anything happens
+```{r}
+# plot all the cells before subsetting, just for reference
+p_celltypes_all <- DimPlot(so_human, group.by = "AAcelltype.orig")
+p_condition_all <- DimPlot(so_human, group.by = "condition")
+p_celltypes_all
+p_condition_all
+```
+Remove the XLMTM cells
+```{r}
+# drop xlmtm
+excluded_disease <- "XLMTM"
+so_human <- subset(so_human, subset = condition != excluded_disease)
+
+# drop unused factor levels 
+so_human$AAcelltype.orig <- droplevels(so_human$AAcelltype.orig)
+
+# confirm skm1/skm2 are now gone entirely, not just zero
+table(so_human$AAcelltype.orig)
+```
+Plot the annotations to confirm removal of disease
+```{r}
+Idents(so_human) <- "AAcelltype.orig"
+p_celltypes <- DimPlot(so_human, group.by = "AAcelltype.orig")
+p_celltypes
+```
+Plot targeted gene expression so we can understand where generally our target genes are
+```{r}
+p_expr <- FeaturePlot(so_human, features = c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2"), order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+p_expr
+```
+
+## step 2: subset to cells of interest
+
+per the mentor call - don't trust the old fusing/activated labels, but the coarse
+subsetting to "this general region of the atlas" is still fine to reuse
+```{r}
+musc_states <- c("MuSCs", "Fusing", "Activated", "CALCR+ MuSCs")
+so_musc <- subset(so_human, subset = AAcelltype.orig %in% musc_states)
+so_musc$AAcelltype.orig <- droplevels(so_musc$AAcelltype.orig)
+
+table(so_musc$AAcelltype.orig)
+```
+
+Global context - where do these cells sit in the full atlas, and where is target gene expression
+```{r}
+umap_full <- Embeddings(so_human, reduction = "umap")
+df_full <- data.frame(
+  UMAP1 = umap_full[, 1], UMAP2 = umap_full[, 2],
+  celltype = as.character(so_human$AAcelltype.orig)
+)
+df_full$highlight <- ifelse(df_full$celltype %in% musc_states, df_full$celltype, "Other")
+df_full$highlight <- factor(df_full$highlight, levels = c("Other", musc_states))
+
+# cheap insurance - these two need to always be in the same cell order
+stopifnot(identical(rownames(df_full), colnames(so_human)))
+
+p_context <- ggplot() +
+  geom_point(data = subset(df_full, highlight == "Other"), aes(UMAP1, UMAP2), color = "grey85", size = 0.4) +
+  geom_point(data = subset(df_full, highlight != "Other"), aes(UMAP1, UMAP2, color = highlight), size = 0.8) +
+  scale_color_manual(values = c("MuSCs" = "#2E86C1", "Activated" = "#C0392B", "Fusing" = "#27AE60", "CALCR+ MuSCs" = "#FFA500"), name = "cell type") +
+  labs(title = "MuSC + Activated + Fusing + CALCR+ overlay") +
+  theme_classic()
+p_context
+```
+
+```{r}
+library(patchwork)
+
+target_genes <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+expr_data <- as.data.frame(t(as.matrix(GetAssayData(so_human, assay = "RNA", layer = "data")[target_genes, ])))
+df_full_expr <- cbind(df_full, expr_data)
+
+plot_list <- list()
+for (gene in target_genes) {
+  p <- ggplot() +
+    geom_point(data = subset(df_full_expr, highlight == "Other"), aes(x = UMAP1, y = UMAP2), color = "grey85", size = 0.4) +
+    geom_point(data = subset(df_full_expr, highlight != "Other"), aes(x = UMAP1, y = UMAP2, color = .data[[gene]]), size = 0.5) +
+    scale_colour_distiller(palette = "Spectral", direction = -1, name = "Expr") +
+    labs(title = gene, x = "UMAP 1", y = "UMAP 2") +
+    theme_classic() +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  plot_list[[gene]] <- p
+}
+final_expr_grid <- wrap_plots(plot_list, ncol = 3)
+final_expr_grid
+```
+
+Global (old embedding) trajectory - kept as a comparison panel since this is the one
+your mentor specifically liked, but the local re-clustered version below is the one
+that actually addresses the "everything's in one cluster" problem
+```{r}
+library(SingleCellExperiment)
+library(slingshot)
+library(ggnewscale)
+
+df_musc_full <- subset(df_full, celltype %in% musc_states)
+cells_to_keep <- rownames(so_human@meta.data)[so_human$AAcelltype.orig %in% musc_states]
+stopifnot(identical(rownames(df_musc_full), cells_to_keep))
+
+sce_global <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_human, assay = "RNA", layer = "counts")[, cells_to_keep]),
+  colData = DataFrame(celltype = df_musc_full$celltype)
+)
+reducedDims(sce_global)$UMAP <- as.matrix(df_musc_full[, c("UMAP1", "UMAP2")])
+
+sce_global <- slingshot(sce_global, clusterLabels = sce_global$celltype, reducedDim = "UMAP",
+                         start.clus = "MuSCs", approx_points = 100)
+df_musc_full$pseudotime <- rowMeans(slingPseudotime(sce_global), na.rm = TRUE)
+
+p_pseudotime_only <- ggplot() +
+  geom_point(data = subset(df_full, !(celltype %in% musc_states)), aes(x = UMAP1, y = UMAP2), color = "grey85", size = 0.4) +
+  geom_point(data = df_musc_full, aes(x = UMAP1, y = UMAP2, color = pseudotime), size = 0.5, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  labs(x = "UMAP 1", y = "UMAP 2") +
+  theme_classic()
+p_pseudotime_only
+```
+
+```{r}
+curves_global <- slingCurves(sce_global, as.df = TRUE)
+dim_cols <- colnames(curves_global)[1:2]
+colnames(curves_global)[colnames(curves_global) == dim_cols[1]] <- "UMAP1"
+colnames(curves_global)[colnames(curves_global) == dim_cols[2]] <- "UMAP2"
+curves_global$lineage_label <- paste("Lineage", curves_global$Lineage)
+
+lineage_levels_global <- sort(unique(curves_global$lineage_label))
+lineage_colors_global <- setNames(
+  RColorBrewer::brewer.pal(max(3, length(lineage_levels_global)), "Dark2")[seq_along(lineage_levels_global)],
+  lineage_levels_global
+)
+
+p_traj_pseudotime <- p_pseudotime_only +
+  new_scale_color() +
+  geom_path(data = curves_global, aes(x = UMAP1, y = UMAP2, group = lineage_label, color = lineage_label), linewidth = 1.2) +
+  scale_color_manual(values = lineage_colors_global, name = "Trajectory") +
+  labs(x = "UMAP 1", y = "UMAP 2")
+p_traj_pseudotime
+```

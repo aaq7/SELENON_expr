@@ -1,0 +1,88 @@
+---
+title: "human_tradeseq_fit"
+output: html_document
+date: "2026-07-17"
+---
+dedicate a new notebook to just tradeseq fitting because r session keeps crashing. 
+```{r}
+library(Seurat)
+library(SingleCellExperiment)
+library(slingshot)
+library(tradeSeq)
+library(dplyr)
+
+so_musc <- readRDS("so_musc_reannotated.rds")
+sce <- readRDS("sce_musc_reannotated.rds")
+
+# catches a variable getting silently overwritten from another open tab,
+# before it fails confusingly inside fitGAM instead
+stopifnot(is(sce, "SingleCellExperiment"))
+
+genes_of_interest <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+```
+fit just the 6 genes of interest
+```{r run-tradeseq-small, cache=TRUE}
+small_gam_path <- "sce_ts_small_human.rds"
+if (file.exists(small_gam_path)) {
+  sce_ts <- readRDS(small_gam_path)
+} else {
+  sce_small <- sce[rownames(sce) %in% genes_of_interest, ]
+  set.seed(42)
+  sce_ts <- fitGAM(sce_small, nknots = 6, verbose = TRUE)
+  saveRDS(sce_ts, small_gam_path)
+  rm(sce_small)
+}
+```
+now fit the rest of the genes in batches 
+```{r run-tradeseq-full, cache=TRUE}
+batch_dir <- "gam_batches"
+dir.create(batch_dir, showWarnings = FALSE)
+var_features <- head(VariableFeatures(so_musc), 300)
+counts_mat <- GetAssayData(so_musc, assay = "RNA", layer = "counts")
+min_cells <- max(30, round(0.01 * ncol(so_musc)))
+detected_enough <- rowSums(counts_mat[var_features, ] > 0) >= min_cells
+var_features <- var_features[detected_enough]
+batch_size <- 20
+gene_batches <- split(var_features, ceiling(seq_along(var_features) / batch_size))
+batch_objects <- vector("list", length(gene_batches))
+for (i in seq_along(gene_batches)) {
+  batch_path <- file.path(batch_dir, paste0("batch_", i, ".rds"))
+  if (file.exists(batch_path)) {
+    batch_objects[[i]] <- readRDS(batch_path)
+    next
+  }
+  sce_batch <- sce[rownames(sce) %in% gene_batches[[i]], ]
+  message(sprintf("fitting batch %d / %d (%d genes)", i, length(gene_batches), length(gene_batches[[i]])))
+  fit <- tryCatch(
+    fitGAM(sce_batch, nknots = 3, verbose = FALSE),
+    error = function(e) {
+      message(sprintf("batch %d failed, skipping: %s", i, conditionMessage(e)))
+      NULL
+    }
+  )
+  if (!is.null(fit)) {
+    saveRDS(fit, batch_path)
+    batch_objects[[i]] <- fit
+  }
+}
+batch_objects <- Filter(Negate(is.null), batch_objects)
+message(sprintf("%d / %d batches fit successfully", length(batch_objects), length(gene_batches)))
+# combine association stats - dedupe in case a gene of interest also landed
+# in a batch as a top variable feature. bind_rows (not rbind) aligns by
+# column name, so a lineage-count mismatch fills NA instead of crashing
+assoc_list <- lapply(batch_objects, function(obj) {
+  res <- associationTest(obj, lineages = TRUE)
+  res$gene <- rownames(res)
+  res
+})
+small_assoc <- associationTest(sce_ts, lineages = TRUE)
+small_assoc$gene <- rownames(small_assoc)
+assoc_list[[length(assoc_list) + 1]] <- small_assoc
+assoc_res <- bind_rows(assoc_list)
+assoc_res <- assoc_res[!duplicated(assoc_res$gene), ]
+assoc_res <- assoc_res[order(assoc_res$waldStat, decreasing = TRUE), ]
+rownames(assoc_res) <- assoc_res$gene
+saveRDS(assoc_res, "assoc_res_human.rds")
+rm(sce)
+gc()
+```
