@@ -1,0 +1,81 @@
+---
+title: "human_cell_type1_selenon_de"
+output: html_document
+date: "2026-08-01"
+---
+
+Attempt a differential gene expression analysis on the fully differentiated Type 1 myonuclei.
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+```
+
+```{r}
+bch_path <- '/Users/aaronquan/Desktop/Beggs Lab/R_notebooks/Weekly_notebooks/Rmd/bch_32sample_annotated.rds'
+so_bch <- readRDS(bch_path)
+
+DefaultAssay(so_bch) <- "RNA"
+so_bch <- DietSeurat(so_bch, assays = "RNA", dimreducs = "umap")
+gc()
+```
+
+Subset just type 1 fibers
+```{r}
+so_t1 <- subset(so_bch, subset = cell_type == "Type I")
+rm(so_bch)
+gc()
+```
+
+for DE test we only need to normalize data and join layers
+```{r}
+so_t1 <- NormalizeData(so_t1, assay = "RNA")
+so_t1 <- JoinLayers(so_t1, assay = "RNA")
+```
+
+split into selenon+ / selenon- buckets
+```{r}
+selenon_expr <- GetAssayData(so_t1, assay = "RNA", layer = "data")["SELENON", ]
+
+so_t1$selenon_status <- ifelse(selenon_expr>0, "Selenon+", "Selenon-")
+
+counts <- table(so_t1$selenon_status)
+print(counts)
+```
+
+run the de test
+```{r}
+Idents(so_t1) <- "selenon_status"
+
+de_selenon <- FindMarkers(
+  so_t1_test,
+  ident.1 = "Selenon+",
+  ident.2 = "Selenon-",
+  assay = "RNA",
+  test.use = "wilcox",
+  min.pct = 0.1,
+  logfc.threshold = 0.25
+)
+
+# view the numerical results in a csv
+de_selenon$gene <- rownames(de_selenon)
+de_selenon <- de_selenon[order(de_selenon$p_val_adj), ]
+write.csv(de_selenon, "type1_selenon_de.csv", row.names = FALSE)
+head(de_selenon, 30)
+```
+ELL2 is in this table, indicates ELL2 is coexpressed?
+
+volcano plot
+```{r}
+# get the significant p vals and log2 fold change
+de_selenon$sig <- de_selenon$p_val_adj < 0.05 & abs(de_selenon$avg_log2FC) > 0.25
+
+p_volcano <- ggplot(de_selenon, aes(x = avg_log2FC, y = -log10(p_val_adj), colour = sig)) +
+  geom_point(alpha = 0.6, size = 1) +
+  scale_colour_manual(values = c("grey70", "#C0392B"), guide = "none") +
+  labs(title = "SELENON+ vs SELENON-",
+       x = "log2 Fold Change", y = "-log10(adj p-value)") +
+  theme_classic()
+
+p_volcano
+```

@@ -1,0 +1,196 @@
+---
+title: "human_cell_analysis5.0"
+output: html_document
+date: "2026-07-22"
+---
+
+=
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+```
+
+load the annotated 32-sample object from last script
+```{r}
+bch_path <- '/Users/aaronquan/Desktop/Beggs Lab/R_notebooks/Weekly_notebooks/Rmd/bch_32sample_annotated.rds'
+so_bch <- readRDS(bch_path)
+
+DefaultAssay(so_bch) <- "RNA"
+# we only need to look at RNA for this notebook, subset it and then drop the rest
+so_bch <- DietSeurat(so_bch, assays = "RNA", dimreducs = "umap")
+gc()
+```
+
+plot the annotated clusters
+```{r}
+DimPlot(so_bch, group.by = "cell_type", label = TRUE, label.size = 4)
+```
+
+subset just the satellite cells and plot them 
+```{r}
+so_musc <- subset(so_bch, subset = cell_type == "Satellite Cells")
+rm(so_bch)
+gc()
+
+DimPlot(so_musc)
+```
+
+feature plot to see where the target genes are expressed in this subset
+```{r}
+target_genes <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+
+so_musc <- NormalizeData(so_musc, assay = "RNA")
+FeaturePlot(so_musc, features = target_genes, order = TRUE, ncol = 3) & scale_colour_distiller(palette = "Spectral", direction = -1)
+```
+
+sub cluster, find the best dimns/res
+```{r}
+so_musc <- FindVariableFeatures(so_musc, nfeatures = 2000)
+so_musc <- ScaleData(so_musc)
+so_musc <- RunPCA(so_musc)
+```
+
+```{r}
+ElbowPlot(so_musc, ndims = 30)
+```
+
+```{r}
+outlier_dims <- 1:10
+outlier_resolution <- 0.053
+
+so_musc <- RunUMAP(so_musc, dims = outlier_dims)
+so_musc <- FindNeighbors(so_musc, dims = outlier_dims)
+so_musc <- FindClusters(so_musc, resolution = outlier_resolution)
+
+DimPlot(so_musc)
+```
+In this chosen resolution and dimensions we get clear separation from the myog cluster
+
+feature plot for the chosen dims/resolution
+```{r}
+p_expr_local <- FeaturePlot(so_musc, features = target_genes, order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+p_expr_local
+```
+
+average pax7 and myf5 per cluster,
+```{r}
+root_check <- AverageExpression(so_musc, features = c("PAX7", "MYF5"), group.by = "seurat_clusters")
+print(root_check)
+```
+
+root define at cluster 0
+```{r}
+root_cluster <- 0
+```
+
+pseudotime over this clustering
+```{r}
+library(SingleCellExperiment)
+library(slingshot)
+library(ggnewscale)
+library(RColorBrewer)
+
+umap_embed <- Embeddings(so_musc, reduction = "umap")
+umap_df <- as.data.frame(umap_embed)
+colnames(umap_df) <- c("UMAP1", "UMAP2")
+umap_df$celltype <- as.character(so_musc$seurat_clusters)
+
+so_musc <- JoinLayers(so_musc, assay = "RNA")
+
+sce <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_musc, assay = "RNA", layer = "counts")),
+  colData = so_musc@meta.data
+)
+reducedDims(sce)$UMAP <- umap_embed
+
+sce <- slingshot(sce, clusterLabels = so_musc$seurat_clusters, reducedDim = "UMAP",
+                  start.clus = root_cluster, approx_points = 100)
+
+pt_matrix <- slingPseudotime(sce)
+so_musc$pseudotime <- rowMeans(pt_matrix, na.rm = TRUE)
+umap_df$pseudotime <- pt_matrix[, 1]
+
+p_pt <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = pseudotime), size = 0.5, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+p_pt
+```
+ok so the grey means that there are multiple lineages that it has calculated, and lineage 1 is the one that goes up and to the left. we need to see what the other ones are
+
+per-lineage pseudotime
+```{r}
+umap_df$pseudotime <- pt_matrix[, 1]
+
+p_pt <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = pseudotime), size = 0.5, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+p_pt
+```
+```{r}
+umap_df$pseudotime <- pt_matrix[, 2]
+
+p_pt <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = pseudotime), size = 0.5, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+p_pt
+```
+```{r}
+umap_df$pseudotime <- pt_matrix[, 3]
+
+p_pt <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = pseudotime), size = 0.5, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+p_pt
+```
+```{r}
+umap_df$pseudotime <- pt_matrix[, 4]
+
+p_pt <- ggplot() +
+  geom_point(data = umap_df, aes(UMAP1, UMAP2, color = pseudotime), size = 0.5, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+p_pt
+```
+for the heatmap i am more interested in lineage 1 because it is the one where we reach differentiation 
+```{r}
+pt_matrix <- slingPseudotime(sce)  
+lineage1_pt <- pt_matrix[, 1]
+
+lineage1_cells <- names(lineage1_pt)[!is.na(lineage1_pt)]
+
+so_musc_l1 <- subset(so_musc, cells = lineage1_cells)
+so_musc_l1$pseudotime <- lineage1_pt[lineage1_cells]
+
+sce_l1 <- sce[, lineage1_cells]
+
+umap_df_l1 <- umap_df[lineage1_cells, ]
+umap_df_l1$pseudotime <- lineage1_pt[lineage1_cells]
+
+p_pt_l1 <- ggplot(umap_df_l1, aes(UMAP1, UMAP2, colour = pseudotime)) +
+  geom_point(size = 0.5, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+p_pt_l1
+```
+
+```{r}
+saveRDS(so_musc_l1, "so_musc_bch32_lineage1.rds")
+saveRDS(sce_l1, "sce_musc_bch32_lineage1.rds")
+```
+
+
+KI67/MKI67 + = sign of asymmetric differentiation 
+
+PCNA/ = sign of proliferation 
+
+MRF4 
+
+MYMK
+
+want to show first window is quiescence and show the second window is proliferatin (self-renewal)

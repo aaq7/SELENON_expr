@@ -1,0 +1,164 @@
+---
+title: "human_lineages_heatmaps_targeted"
+output: html_document
+date: "2026-07-29"
+---
+
+```{r}
+library(tradeSeq)
+library(viridis)
+library(pheatmap)
+
+genes_of_interest <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2", "MKI67", "PCNA", "MYF6", "MYMK")
+
+ann_row_colors_6 <- list(
+  Gene = c("PAX7" = "#1A5276", "MYF5" = "#2E86C1", "MYOD1" = "#28B463", "MYOG" = "#1E8449",
+           "SELENON" = "#C0392B", "ELL2" = "#E74C3C", "MKI67" = "#8E44AD", "PCNA" = "#9B59B6",
+           "MYF6" = "#D68910", "MYMK" = "#F39C12")
+)
+```
+
+```{r}
+res <- 150
+sce_ts <- readRDS("sce_ts_small_lineage_1.rds")
+
+smooth_6 <- do.call(rbind, lapply(genes_of_interest, function(g) {
+  pred <- predictSmooth(sce_ts, gene = g, nPoints = res, tidy = TRUE)
+  pred$yhat[pred$lineage == 1]
+}))
+rownames(smooth_6) <- genes_of_interest
+colnames(smooth_6) <- paste0("pt_", seq_len(res))
+
+smooth_6_scaled <- t(scale(t(smooth_6)))
+smooth_6_scaled <- pmin(pmax(smooth_6_scaled, -2.5), 2.5)
+
+row_ann_6 <- data.frame(row.names = rownames(smooth_6_scaled), Gene = rownames(smooth_6_scaled))
+pt_probe_6 <- predictSmooth(sce_ts, gene = genes_of_interest[1], nPoints = res, tidy = TRUE)
+pt_seq_6 <- pt_probe_6[pt_probe_6$lineage == 1, "time"]
+col_ann_6 <- data.frame(row.names = colnames(smooth_6_scaled), Pseudotime = pt_seq_6)
+ann_col_colors_6 <- list(Pseudotime = viridis(100, option = "plasma"))
+
+p_L1 <- pheatmap(
+  smooth_6_scaled,
+  color = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows = FALSE, 
+  cluster_cols = FALSE,
+  show_rownames = FALSE, 
+  show_colnames = FALSE,
+  fontsize_row = 12,
+  annotation_row = row_ann_6, annotation_col = col_ann_6,
+  annotation_colors = c(ann_row_colors_6, ann_col_colors_6),
+  cellheight = 45, border_color = NA,
+  main = "Lineage 1"
+)
+p_L1
+```
+
+```{r}
+res <- 150
+sce_ts <- readRDS("sce_ts_small_lineage_2.rds")
+
+smooth_6 <- do.call(rbind, lapply(genes_of_interest, function(g) {
+  pred <- predictSmooth(sce_ts, gene = g, nPoints = res, tidy = TRUE)
+  pred$yhat[pred$lineage == 2]
+}))
+rownames(smooth_6) <- genes_of_interest
+colnames(smooth_6) <- paste0("pt_", seq_len(res))
+
+smooth_6_scaled <- t(scale(t(smooth_6)))
+smooth_6_scaled <- pmin(pmax(smooth_6_scaled, -2.5), 2.5)
+
+row_ann_6 <- data.frame(row.names = rownames(smooth_6_scaled), Gene = rownames(smooth_6_scaled))
+pt_probe_6 <- predictSmooth(sce_ts, gene = genes_of_interest[1], nPoints = res, tidy = TRUE)
+pt_seq_6 <- pt_probe_6[pt_probe_6$lineage == 2, "time"]
+col_ann_6 <- data.frame(row.names = colnames(smooth_6_scaled), Pseudotime = pt_seq_6)
+ann_col_colors_6 <- list(Pseudotime = viridis(100, option = "plasma"))
+
+p_L2 <- pheatmap(
+  smooth_6_scaled,
+  color = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows = FALSE, 
+  cluster_cols = FALSE,
+  show_rownames = FALSE, 
+  show_colnames = FALSE,
+  fontsize_row = 12,
+  annotation_row = row_ann_6, annotation_col = col_ann_6,
+  annotation_colors = c(ann_row_colors_6, ann_col_colors_6),
+  cellheight = 45, border_color = NA,
+  main = "Lineage 2"
+)
+p_L2
+```
+
+```{r}
+res <- 150
+sce_ts <- readRDS("sce_ts_small_lineage_3.rds")
+
+smooth_6 <- do.call(rbind, lapply(genes_of_interest, function(g) {
+  pred <- predictSmooth(sce_ts, gene = g, nPoints = res, tidy = TRUE)
+  pred$yhat[pred$lineage == 3]
+}))
+rownames(smooth_6) <- genes_of_interest
+colnames(smooth_6) <- paste0("pt_", seq_len(res))
+
+smooth_6_scaled <- t(scale(t(smooth_6)))
+smooth_6_scaled <- pmin(pmax(smooth_6_scaled, -2.5), 2.5)
+
+row_ann_6 <- data.frame(row.names = rownames(smooth_6_scaled), Gene = rownames(smooth_6_scaled))
+pt_probe_6 <- predictSmooth(sce_ts, gene = genes_of_interest[1], nPoints = res, tidy = TRUE)
+pt_seq_6 <- pt_probe_6[pt_probe_6$lineage == 3, "time"]
+col_ann_6 <- data.frame(row.names = colnames(smooth_6_scaled), Pseudotime = pt_seq_6)
+ann_col_colors_6 <- list(Pseudotime = viridis(100, option = "plasma"))
+
+p_L3 <- pheatmap(
+  smooth_6_scaled,
+  color = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows = FALSE, 
+  cluster_cols = FALSE,
+  show_rownames = FALSE, 
+  show_colnames = FALSE,
+  fontsize_row = 12,
+  annotation_row = row_ann_6, annotation_col = col_ann_6,
+  annotation_colors = c(ann_row_colors_6, ann_col_colors_6),
+  cellheight = 45, border_color = NA,
+  main = "Lineage 3"
+)
+p_L3
+```
+
+```{r}
+res <- 150
+sce_ts <- readRDS("sce_ts_small_lineage_4.rds")
+
+smooth_6 <- do.call(rbind, lapply(genes_of_interest, function(g) {
+  pred <- predictSmooth(sce_ts, gene = g, nPoints = res, tidy = TRUE)
+  pred$yhat[pred$lineage == 4]
+}))
+rownames(smooth_6) <- genes_of_interest
+colnames(smooth_6) <- paste0("pt_", seq_len(res))
+
+smooth_6_scaled <- t(scale(t(smooth_6)))
+smooth_6_scaled <- pmin(pmax(smooth_6_scaled, -2.5), 2.5)
+
+row_ann_6 <- data.frame(row.names = rownames(smooth_6_scaled), Gene = rownames(smooth_6_scaled))
+pt_probe_6 <- predictSmooth(sce_ts, gene = genes_of_interest[1], nPoints = res, tidy = TRUE)
+pt_seq_6 <- pt_probe_6[pt_probe_6$lineage == 4, "time"]
+col_ann_6 <- data.frame(row.names = colnames(smooth_6_scaled), Pseudotime = pt_seq_6)
+ann_col_colors_6 <- list(Pseudotime = viridis(100, option = "plasma"))
+
+p_L4 <- pheatmap(
+  smooth_6_scaled,
+  color = colorRampPalette(c("#4575B4", "#FFFFBF", "#D73027"))(100),
+  cluster_rows = FALSE, 
+  cluster_cols = FALSE,
+  show_rownames = FALSE, 
+  show_colnames = FALSE,
+  fontsize_row = 12,
+  annotation_row = row_ann_6, annotation_col = col_ann_6,
+  annotation_colors = c(ann_row_colors_6, ann_col_colors_6),
+  cellheight = 45, border_color = NA,
+  main = "Lineage 4"
+)
+p_L4
+```
+```

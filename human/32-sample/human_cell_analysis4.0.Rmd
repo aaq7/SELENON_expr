@@ -1,0 +1,149 @@
+---
+title: "bch_32sample_annotation"
+output: html_document
+date: "2026-07-21"
+---
+
+Since we identified the markers in the previous notebook, the next thing to do now is just annotate
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+```
+
+Load the object and check its labels
+```{r}
+bch_path <- "/Users/aaronquan/bch_samples_final_clean_sct_harmony_umap.rds"
+so_bch <- readRDS(bch_path)
+table(so_bch$seurat_clusters)
+```
+
+Plot the clusters before doing anything
+```{r}
+DimPlot(so_bch, group.by = "seurat_clusters", label = TRUE)
+```
+Mapping from Lek lab slides:
+MYH1 --> Type IIX 
+MYH2 --> Type IIA 
+MYH7 --> Type I 
+PAX7 --> Satellite Cells 
+DCN --> FAPs 
+ERG --> Endothelial 
+CARMN --> ?
+DOCK8 --> ?
+```{r}
+marker_genes <- c("PAX7", "MYH7", "MYH2", "MYH1", "DCN", "ERG", "CARMN", "DOCK8")
+
+marker_genes1 <- c("PAX7", "MYH7", "MYH2", "MYH1")
+
+# use blue pallet 
+p_markers1 <- FeaturePlot(so_bch, features = marker_genes1, ncol = 2, order = TRUE) &
+  scale_colour_gradient(low = "lightgrey", high = "blue")
+p_markers1
+```
+
+```{r}
+marker_genes2 <- c("DCN", "ERG", "CARMN", "DOCK8")
+
+# use blue pallet 
+p_markers2 <- FeaturePlot(so_bch, features = marker_genes2, ncol = 2, order = TRUE) &
+  scale_colour_gradient(low = "lightgrey", high = "blue")
+p_markers2
+```
+CARMN -- cluster 8 = smooth muscle
+DOCK8 -- cluster 9, 6, 10
+
+
+what genes actually define each cluster
+```{r}
+markers_path <- '/Users/aaronquan/Desktop/Beggs Lab/Figures/Tables/cluster_markers_full.csv'
+cluster_markers <- read.csv(markers_path)
+
+# show the results of the csv
+top_markers_per_cluster <- cluster_markers %>%
+  group_by(cluster) %>%
+  slice_max(avg_log2FC, n = 8)
+print(top_markers_per_cluster, n = 200)
+```
+
+Markers not found in the Lek lab deck - clusters 6, 9, 10, 11
+
+These labels come entirely from FindAllMarkers 
+CD163 -- cluster 6
+CD3E -- cluster 9
+STAB2 -- cluster 10
+TPSB2 -- cluster 11
+```{r}
+inferred_genes <- c("CD163", "CD3E", "STAB2", "TPSB2")
+
+p_inferred <- FeaturePlot(so_bch, features = inferred_genes, ncol = 2, order = TRUE) &
+  scale_colour_gradient(low = "lightgrey", high = "blue")
+p_inferred
+```
+
+Cluster 6: 
+- FindAllMarkers top genes: CD163, LILRB5, F13A1, CD86, MS4A6A, CLEC7A
+- macrophages, monocytes --> myeloid cells
+
+Cluster 9:
+- FindAllMarkers top genes: CD3E, LCK, IL7R, THEMIS, BCL11B, UBASH3A
+- t cells
+
+Cluster 10:
+- FindAllMarkers top genes: PKHD1L1, ENSG00000235122, TSPEAR, RELN, STAB2, MMRN1
+- endothelial?  lymphatic ec
+
+Cluster 11: 
+- FindAllMarkers top genes: TPSB2, TPSAB1, CPA3, HDC, MS4A2
+- mast cells
+
+need more analysis on cluster 10
+```{r}
+candidate_markers <- c(
+  "PROX1", "LYVE1", "PDPN",      # lymphatic ec
+  "NR2F2", "ACKR1", "SELP",      # venous ec / post-capillary venule
+  "GJA5", "SEMA3G", "BMX",       # arterial ec
+  "CHRNA1", "MUSK", "COLQ",      # nmj
+  "NRG3", "RELN"                 
+)
+candidate_markers <- candidate_markers[candidate_markers %in% rownames(so_bch)]
+
+FeaturePlot(so_bch, features = candidate_markers, order = TRUE, ncol = 4) &
+  scale_colour_gradient(low = "lightgrey", high = "blue")
+
+```
+
+apply the mapping
+```{r}
+table(so_bch$seurat_clusters)
+
+cluster_label_map <- c(
+  "0"  = "Type I",
+  "1"  = "Type IIA",
+  "2"  = "Type IIX",
+  "3"  = "Satellite Cells",
+  "4"  = "FAPs",
+  "5"  = "FAPs", # 2 clusters full of DCN
+  "6"  = "Myeloid Cells",
+  "7"  = "Endothelial",
+  "8"  = "Smooth Muscle",
+  "9"  = "T Cells",
+  "10" = "Unknown",
+  "11" = "Mast Cells"
+)
+
+# apply the mapping
+so_bch$cell_type <- unname(cluster_label_map[as.character(so_bch$seurat_clusters)])
+saveRDS(so_bch, "bch_32sample_annotated.rds")
+```
+
+Seurat cluster
+```{r}
+DimPlot(so_bch, group.by = "seurat_clusters", label = TRUE, label.size = 5) 
+```
+
+Annotated seurat cluster
+```{r}
+DimPlot(so_bch, group.by = "cell_type", label = TRUE, label.size = 5) 
+```

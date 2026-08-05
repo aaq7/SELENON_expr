@@ -1,0 +1,234 @@
+---
+title: "human_cell_analysis6.0"
+output: html_document
+date: "2026-07-29"
+---
+
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+
+target_genes <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2", "MKI67", "PCNA", "MYF6", "MYMK")
+# adding genes that tell us about quiescence vs proliferation
+```
+
+load the annotated 32-sample object and susbset the satellite cells
+```{r}
+bch_path <- '/Users/aaronquan/Desktop/Beggs Lab/R_notebooks/Weekly_notebooks/Rmd/bch_32sample_annotated.rds'
+so_bch <- readRDS(bch_path)
+
+DefaultAssay(so_bch) <- "RNA"
+so_bch <- DietSeurat(so_bch, assays = "RNA", dimreducs = "umap")
+gc()
+
+so_musc <- subset(so_bch, subset = cell_type == "Satellite Cells")
+rm(so_bch)
+gc()
+
+so_musc <- NormalizeData(so_musc, assay = "RNA")
+```
+
+
+Feature plot over all the genes
+```{r}
+FeaturePlot(so_musc, features = target_genes, order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+```
+
+Subcluster with dimensions and resolution from last week
+```{r}
+so_musc <- FindVariableFeatures(so_musc, nfeatures = 2000)
+so_musc <- ScaleData(so_musc)
+so_musc <- RunPCA(so_musc)
+
+outlier_dims <- 1:10
+outlier_resolution <- 0.053
+```
+
+Preprocess the seurat for plotting
+```{r}
+so_musc <- RunUMAP(so_musc, dims = outlier_dims)
+so_musc <- FindNeighbors(so_musc, dims = outlier_dims)
+so_musc <- FindClusters(so_musc, resolution = outlier_resolution)
+
+# visualize the cluster
+DimPlot(so_musc)
+```
+```{r}
+p_expr_local <- FeaturePlot(so_musc, features = target_genes, order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+p_expr_local
+```
+
+Define the root, we can confirm this with avg expression
+```{r}
+root_check <- AverageExpression(so_musc, features = c("PAX7", "MYF5"), group.by = "seurat_clusters")
+print(root_check)
+
+root_cluster <- 0
+```
+
+Create a SCE object and run slingshot 
+```{r}
+library(SingleCellExperiment)
+library(slingshot)
+
+umap_embed <- Embeddings(so_musc, reduction = "umap")
+so_musc <- JoinLayers(so_musc, assay = "RNA")
+
+sce <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_musc, assay = "RNA", layer = "counts")),
+  colData = so_musc@meta.data
+)
+reducedDims(sce)$UMAP <- umap_embed
+
+sce <- slingshot(sce, clusterLabels = so_musc$seurat_clusters, reducedDim = "UMAP",
+                  start.clus = root_cluster, approx_points = 100)
+
+print(slingLineages(sce))
+```
+
+Save the full multi-lineage fitted object
+```{r}
+saveRDS(so_musc, "so_musc_bch32_full.rds")
+saveRDS(sce, "sce_bch32_full_4lineage.rds")
+```
+
+```{r}
+pt_matrix <- slingPseudotime(sce)
+cw_matrix <- slingCurveWeights(sce)
+counts_full <- assay(sce, "counts")
+
+umap_df <- as.data.frame(umap_embed)
+colnames(umap_df) <- c("UMAP1", "UMAP2")
+```
+
+```{r}
+lineage_pt_1 <- pt_matrix[, 1]
+lineage_cells_1 <- names(lineage_pt_1)[!is.na(lineage_pt_1)]
+
+pt_sub_1 <- pt_matrix[lineage_cells_1, , drop = FALSE]
+cw_sub_1 <- cw_matrix[lineage_cells_1, , drop = FALSE]
+pt_sub_1[is.na(pt_sub_1)] <- 0
+cw_sub_1[is.na(cw_sub_1)] <- 0
+
+lineage_data_1 <- list(
+  cells = lineage_cells_1,
+  counts = counts_full[, lineage_cells_1],
+  pt = pt_sub_1,
+  cw = cw_sub_1,
+  pseudotime = lineage_pt_1[lineage_cells_1]
+)
+saveRDS(lineage_data_1, "lineage_data_1.rds")
+
+df_1 <- umap_df
+df_1$pseudotime <- NA_real_
+df_1[lineage_data_1$cells, "pseudotime"] <- lineage_data_1$pseudotime
+
+p_pt_1 <- ggplot(df_1, aes(UMAP1, UMAP2, colour = pseudotime)) +
+  geom_point(size = 0.4, alpha = 0.85, na.rm = TRUE) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime", na.value = "grey90") +
+  theme_classic() +
+  labs(title = "Lineage 1")
+
+p_pt_1
+ggsave("pseudotime_lineage_1.png", p_pt_1, width = 7, height = 6)
+```
+
+```{r}
+lineage_pt_2 <- pt_matrix[, 2]
+lineage_cells_2 <- names(lineage_pt_2)[!is.na(lineage_pt_2)]
+
+pt_sub_2 <- pt_matrix[lineage_cells_2, , drop = FALSE]
+cw_sub_2 <- cw_matrix[lineage_cells_2, , drop = FALSE]
+pt_sub_2[is.na(pt_sub_2)] <- 0
+cw_sub_2[is.na(cw_sub_2)] <- 0
+
+lineage_data_2 <- list(
+  cells = lineage_cells_2,
+  counts = counts_full[, lineage_cells_2],
+  pt = pt_sub_2,
+  cw = cw_sub_2,
+  pseudotime = lineage_pt_2[lineage_cells_2]
+)
+saveRDS(lineage_data_2, "lineage_data_2.rds")
+
+df_2 <- umap_df
+df_2$pseudotime <- NA_real_
+df_2[lineage_data_2$cells, "pseudotime"] <- lineage_data_2$pseudotime
+
+p_pt_2 <- ggplot(df_2, aes(UMAP1, UMAP2, colour = pseudotime)) +
+  geom_point(size = 0.4, alpha = 0.85, na.rm = TRUE) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime", na.value = "grey90") +
+  theme_classic() +
+  labs(title = "Lineage 2")
+
+p_pt_2
+ggsave("pseudotime_lineage_2.png", p_pt_2, width = 7, height = 6)
+```
+
+```{r}
+lineage_pt_3 <- pt_matrix[, 3]
+lineage_cells_3 <- names(lineage_pt_3)[!is.na(lineage_pt_3)]
+
+pt_sub_3 <- pt_matrix[lineage_cells_3, , drop = FALSE]
+cw_sub_3 <- cw_matrix[lineage_cells_3, , drop = FALSE]
+pt_sub_3[is.na(pt_sub_3)] <- 0
+cw_sub_3[is.na(cw_sub_3)] <- 0
+
+lineage_data_3 <- list(
+  cells = lineage_cells_3,
+  counts = counts_full[, lineage_cells_3],
+  pt = pt_sub_3,
+  cw = cw_sub_3,
+  pseudotime = lineage_pt_3[lineage_cells_3]
+)
+saveRDS(lineage_data_3, "lineage_data_3.rds")
+
+df_3 <- umap_df
+df_3$pseudotime <- NA_real_
+df_3[lineage_data_3$cells, "pseudotime"] <- lineage_data_3$pseudotime
+
+p_pt_3 <- ggplot(df_3, aes(UMAP1, UMAP2, colour = pseudotime)) +
+  geom_point(size = 0.4, alpha = 0.85, na.rm = TRUE) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime", na.value = "grey90") +
+  theme_classic() +
+  labs(title = "Lineage 3")
+
+p_pt_3
+ggsave("pseudotime_lineage_3.png", p_pt_3, width = 7, height = 6)
+```
+
+```{r}
+lineage_pt_4 <- pt_matrix[, 4]
+lineage_cells_4 <- names(lineage_pt_4)[!is.na(lineage_pt_4)]
+
+pt_sub_4 <- pt_matrix[lineage_cells_4, , drop = FALSE]
+cw_sub_4 <- cw_matrix[lineage_cells_4, , drop = FALSE]
+pt_sub_4[is.na(pt_sub_4)] <- 0
+cw_sub_4[is.na(cw_sub_4)] <- 0
+
+lineage_data_4 <- list(
+  cells = lineage_cells_4,
+  counts = counts_full[, lineage_cells_4],
+  pt = pt_sub_4,
+  cw = cw_sub_4,
+  pseudotime = lineage_pt_4[lineage_cells_4]
+)
+saveRDS(lineage_data_4, "lineage_data_4.rds")
+
+df_4 <- umap_df
+df_4$pseudotime <- NA_real_
+df_4[lineage_data_4$cells, "pseudotime"] <- lineage_data_4$pseudotime
+
+p_pt_4 <- ggplot(df_4, aes(UMAP1, UMAP2, colour = pseudotime)) +
+  geom_point(size = 0.4, alpha = 0.85, na.rm = TRUE) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime", na.value = "grey90") +
+  theme_classic() +
+  labs(title = "Lineage 4")
+
+p_pt_4
+ggsave("pseudotime_lineage_4.png", p_pt_4, width = 7, height = 6)
+```

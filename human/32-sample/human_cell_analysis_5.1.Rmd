@@ -1,0 +1,89 @@
+---
+title: "human_cell_analysis5.1"
+output: html_document
+date: "2026-07-24"
+---
+
+The goal of this notebook is to investigate the 2 distinct timeframes for which Pax7 is upregulated. We want to understand the expression of other genes to confirm asymmetric division. This can also help us understand why one upregulates SELENON and why one doesnt, especially if we copy this analysis with the mouse cells
+```{r}
+library(Seurat)
+library(SingleCellExperiment)
+library(slingshot)
+library(tradeSeq)
+library(ggplot2)
+library(dplyr)
+```
+
+load the lineage 1 satellite cells + the GAM-fit 6-gene model
+```{r}
+so_musc_l1 <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/R_notebooks/Weekly_notebooks/Rmd/so_musc_bch32_lineage1.rds')
+
+sce_ts <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/R_notebooks/Weekly_notebooks/Rmd/sce_ts_small_bch32.rds')
+```
+
+set the two window boundaries
+```{r}
+window1_range <- c(0.5, 1.25)   
+window2_range <- c(13.5, 14.25)
+```
+
+subset cells by pseudotime into the two windows
+```{r}
+so_window1 <- subset(so_musc_l1, subset = pseudotime >= window1_range[1] & pseudotime <= window1_range[2])
+so_window2 <- subset(so_musc_l1, subset = pseudotime >= window2_range[1] & pseudotime <= window2_range[2])
+```
+
+feature plot for each window
+```{r}
+target_genes <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2")
+
+FeaturePlot(so_window1, features = target_genes, order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+
+FeaturePlot(so_window2, features = target_genes, order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+```
+Window 1 is very underwhelming because we are not seeing much of any expression. however i think window 2 is where in mice cells there is early selenon upregulation. i am more interested in investigating that.
+
+build sce directly from the pseudotime these cells already have (inherited
+from so_musc_l1 when subset by window_range) - not recomputing it, which is
+what was disconnecting the heatmap from your manual window bounds
+```{r}
+so_window1 <- JoinLayers(so_window1, assay = "RNA")
+
+sce_w1 <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_window1, assay = "RNA", layer = "counts")),
+  colData = so_window1@meta.data
+)
+
+pt_w1 <- matrix(so_window1$pseudotime, ncol = 1, dimnames = list(colnames(so_window1), "Lineage1"))
+cw_w1 <- matrix(1, ncol = 1, nrow = ncol(so_window1), dimnames = list(colnames(so_window1), "Lineage1"))
+
+cat(sprintf("window 1 pseudotime range: %.3f to %.3f\n", min(pt_w1), max(pt_w1)))
+```
+
+```{r}
+so_window2 <- JoinLayers(so_window2, assay = "RNA")
+
+sce_w2 <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_window2, assay = "RNA", layer = "counts")),
+  colData = so_window2@meta.data
+)
+
+pt_w2 <- matrix(so_window2$pseudotime, ncol = 1, dimnames = list(colnames(so_window2), "Lineage1"))
+cw_w2 <- matrix(1, ncol = 1, nrow = ncol(so_window2), dimnames = list(colnames(so_window2), "Lineage1"))
+
+cat(sprintf("window 2 pseudotime range: %.3f to %.3f\n", min(pt_w2), max(pt_w2)))
+```
+
+```{r}
+saveRDS(so_window1, "so_musc_32_window1.rds")
+saveRDS(sce_w1, "sce_musc_32_window1.rds")
+saveRDS(pt_w1, "pt_w_window1.rds")
+saveRDS(cw_w1, "cw_w_window1.rds")
+
+saveRDS(so_window2, "so_musc_32_window2.rds")
+saveRDS(sce_w2, "sce_musc_32_window2.rds")
+saveRDS(pt_w2, "pt_w_window2.rds")
+saveRDS(cw_w2, "cw_w_window2.rds")
+```

@@ -1,0 +1,93 @@
+---
+title: "human_lineages_tradeseq_fit"
+output: html_document
+date: "2026-07-29"
+---
+
+```{r}
+lineage_id <- 1 
+```
+
+```{r}
+library(Seurat)
+library(SingleCellExperiment)
+library(tradeSeq)
+library(dplyr)
+
+# load the multi-lineage fitted object
+so_musc <- readRDS("so_musc_bch32_full.rds")
+# load the lineage data specific to the lineage we are on 
+lineage_data <- readRDS(sprintf("lineage_data_%d.rds", lineage_id))
+
+genes_of_interest <- c("PAX7", "MYF5", "MYOD1", "MYOG", "SELENON", "ELL2", "MKI67", "PCNA", "MRF4", "MYMK")
+```
+
+fit just the genes of interest
+```{r}
+small_gam_path <- sprintf("sce_ts_small_lineage_%d.rds", lineage_id)
+if (file.exists(small_gam_path)) {
+  sce_ts <- readRDS(small_gam_path)
+} else {
+  # if not avaliable then fitGAM on just the genes of interest (we are only interested in local heatmap)
+  counts_small <- lineage_data$counts[genes_of_interest, ]
+  set.seed(42)
+  sce_ts <- fitGAM(counts = counts_small, pseudotime = lineage_data$pt,
+                    cellWeights = lineage_data$cw, nknots = 6, verbose = TRUE)
+  saveRDS(sce_ts, small_gam_path)
+}
+```
+
+fit the rest of the genes in batches to conserve memory
+```{r}
+batch_dir <- sprintf("gam_batches_lineage_%d", lineage_id)
+dir.create(batch_dir, showWarnings = FALSE)
+
+var_features <- head(VariableFeatures(so_musc), 300)
+min_cells <- max(30, round(0.01 * length(lineage_data$cells)))
+detected_enough <- rowSums(lineage_data$counts[var_features, ] > 0) >= min_cells
+var_features <- var_features[detected_enough]
+
+batch_size <- 20
+gene_batches <- split(var_features, ceiling(seq_along(var_features) / batch_size))
+batch_objects <- vector("list", length(gene_batches))
+for (i in seq_along(gene_batches)) {
+  batch_path <- file.path(batch_dir, paste0("batch_", i, ".rds"))
+  if (file.exists(batch_path)) {
+    batch_objects[[i]] <- readRDS(batch_path)
+    next
+  }
+  counts_batch <- lineage_data$counts[gene_batches[[i]], ]
+  message(sprintf("fitting batch %d / %d (%d genes)", i, length(gene_batches), length(gene_batches[[i]])))
+  fit <- tryCatch(
+    fitGAM(counts = counts_batch, pseudotime = lineage_data$pt, cellWeights = lineage_data$cw,
+           nknots = 3, verbose = FALSE),
+    error = function(e) {
+      message(sprintf("batch %d failed, skipping: %s", i, conditionMessage(e)))
+      NULL
+    }
+  )
+  if (!is.null(fit)) {
+    saveRDS(fit, batch_path)
+    batch_objects[[i]] <- fit
+  }
+}
+batch_objects <- Filter(Negate(is.null), batch_objects)
+message(sprintf("%d / %d batches fit successfully", length(batch_objects), length(gene_batches)))
+
+assoc_list <- lapply(batch_objects, function(obj) {
+  res <- associationTest(obj, lineages = TRUE)
+  res$gene <- rownames(res)
+  res
+})
+small_assoc <- associationTest(sce_ts, lineages = TRUE)
+small_assoc$gene <- rownames(small_assoc)
+assoc_list[[length(assoc_list) + 1]] <- small_assoc
+
+assoc_res <- bind_rows(assoc_list)
+assoc_res <- assoc_res[!duplicated(assoc_res$gene), ]
+assoc_res <- assoc_res[order(assoc_res$waldStat, decreasing = TRUE), ]
+rownames(assoc_res) <- assoc_res$gene
+
+saveRDS(assoc_res, sprintf("assoc_res_lineage_%d.rds", lineage_id))
+gc()
+```

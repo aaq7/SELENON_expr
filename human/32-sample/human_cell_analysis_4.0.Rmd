@@ -1,0 +1,138 @@
+---
+title: "human_cell_analysis_4.0"
+output: html_document
+date: "2026-07-18"
+---
+
+this object is already fully processed (harmony integration + umap already
+computed per the filename) - the whole point of this notebook is to NOT
+redo any of that. just read what's already there, plot marker genes, and
+assign labels
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+```
+
+Load the object and check its structure before doing anything else - this
+tells us the assay/reduction names we actually have, instead of assuming
+```{r}
+bch_path <- "/Users/aaronquan/bch_samples_final_clean_sct_harmony_umap.rds"
+so_bch <- readRDS(bch_path)
+
+so_bch
+Assays(so_bch)
+Reductions(so_bch)
+head(so_bch@meta.data)
+
+cat(sprintf("cells: %d, genes: %d\n", ncol(so_bch), nrow(so_bch)))
+cat(sprintf("object size: %.1f GB\n", as.numeric(object.size(so_bch)) / 1e9))
+```
+
+Confirm seurat_clusters already exists - it should, this was already
+clustered before you got the file
+```{r}
+stopifnot("seurat_clusters" %in% colnames(so_bch@meta.data))
+table(so_bch$seurat_clusters)
+```
+
+Quick look at the existing clustering before annotating anything - this is
+the same shape your mentor already saw and commented on (cluster 7's shape)
+```{r}
+DimPlot(so_bch, group.by = "seurat_clusters", label = TRUE, label.size = 5) +
+  labs(title = "seurat_clusters")
+```
+
+Marker genes, pulled directly from your postdoc's slides (not guessed):
+pax7 = satellite cells, myh7 = type i, myh2 = type iia, myh1 = type iix,
+dcn = faps, erg = endothelial, carmn = pericytes/mural cells (double check
+with her whether she's splitting this out or lumping it into faps - her
+simplified reference umap only labels 6 groups, not 7)
+```{r}
+marker_genes <- c("PAX7", "MYH7", "MYH2", "MYH1", "DCN", "ERG", "CARMN")
+stopifnot(all(marker_genes %in% rownames(so_bch)))
+
+p_markers <- FeaturePlot(so_bch, features = marker_genes, ncol = 4, order = TRUE) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+ggsave("bch_marker_featureplot.png", p_markers, width = 16, height = 8)
+p_markers
+```
+
+Data-driven cross-check - what genes actually define each cluster,
+independent of which markers we already had in mind. capping cells per
+cluster keeps this fast and light on a big harmonized object without
+meaningfully hurting the result
+```{r}
+so_bch <- PrepSCTFindMarkers(so_bch)
+
+Idents(so_bch) <- "seurat_clusters"
+
+cluster_markers <- FindAllMarkers(
+  so_bch,
+  assay = "SCT",
+  only.pos = TRUE,
+  min.pct = 0.25,
+  logfc.threshold = 0.25,
+  max.cells.per.ident = 2000
+)
+
+str(cluster_markers)
+```
+
+Average marker gene expression per cluster - read this alongside the
+feature plots and the marker table above to decide each cluster's identity
+```{r}
+avg_expr_per_cluster <- AverageExpression(so_bch, features = marker_genes, group.by = "seurat_clusters")
+print(avg_expr_per_cluster)
+```
+
+Cluster 7 specifically - your mentor flagged its shape as interesting, worth
+a closer look before you commit to a label for it
+```{r}
+cluster7_markers <- cluster_markers %>% filter(cluster == "7") %>% slice_max(avg_log2FC, n = 15)
+print(cluster7_markers)
+```
+
+--- manual step: fill this in once you've reviewed everything above ---
+match each cluster number to a real label. check table(so_bch$seurat_clusters)
+for exactly how many clusters you have (12, numbered 0-11 per your reference
+plot) and edit this to match
+```{r}
+table(so_bch$seurat_clusters)
+
+cluster_label_map <- c(
+  "0"  = "Type I Fiber",
+  "1"  = "Type IIA Fiber",
+  "2"  = "Type IIX Fiber",
+  "3"  = "Satellite Cells",
+  "4"  = "FAPs",
+  "5"  = "FAPs",
+  "6"  = "EDIT ME - check top markers",
+  "7"  = "Endothelial",
+  "8"  = "Pericytes/Mural",
+  "9"  = "EDIT ME - check top markers",
+  "10" = "EDIT ME - check top markers",
+  "11" = "EDIT ME - check top markers"
+)
+
+# unname() matters here - without it, seurat tries to match cell barcodes
+# against the label text itself and errors out with "no cell overlap"
+so_bch$cell_type <- unname(cluster_label_map[as.character(so_bch$seurat_clusters)])
+table(so_bch$cell_type)
+```
+
+Checkpoint - save the annotated object once the labels above are filled in
+```{r}
+saveRDS(so_bch, "bch_32sample_annotated.rds")
+```
+
+Final plots - seurat clusters, then annotations
+```{r}
+DimPlot(so_bch, group.by = "seurat_clusters", label = TRUE, label.size = 5) +
+  labs(title = "seurat_clusters")
+```
+
+```{r}
+DimPlot(so_bch, group.by = "cell_type", label = TRUE, label.size = 5) +
+  labs(title = "cell type annotations")
+```
