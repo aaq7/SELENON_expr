@@ -1,0 +1,141 @@
+---
+title: "mice_pax7_windows"
+output: html_document
+date: "2026-07-25"
+---
+
+same process as the human bch_pax7_windows notebook - find the two pax7
+upregulation windows, split cells accordingly, look at the other target
+genes within each window separately
+```{r}
+library(Seurat)
+library(SingleCellExperiment)
+library(slingshot)
+library(tradeSeq)
+library(dplyr)
+library(ggplot2)
+library(RColorBrewer)
+```
+
+load + standard preprocessing, same as before
+```{r}
+so_sat <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/so_sat.rds')
+
+so_sat <- NormalizeData(so_sat)
+so_sat <- FindVariableFeatures(so_sat, nfeatures = 2000)
+so_sat <- ScaleData(so_sat)
+so_sat <- RunPCA(so_sat)
+so_sat <- RunUMAP(so_sat, dims = 1:24)
+so_sat <- FindNeighbors(so_sat, dims = 1:24)
+so_sat <- FindClusters(so_sat, resolution = 0.09)
+so_sat[["umap"]]@cell.embeddings[, "umap_1"] <- so_sat[["umap"]]@cell.embeddings[, "umap_1"] * -1
+
+genes_of_interest <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+```
+
+slingshot, same as before - 2 lineages, lineage 1 = differentiation
+```{r}
+umap_embed <- Embeddings(so_sat, reduction = "umap")
+cluster_ids <- Idents(so_sat)
+
+sce <- SingleCellExperiment(
+  assays = list(counts = GetAssayData(so_sat, assay = "RNA", layer = "counts")),
+  colData = so_sat@meta.data
+)
+reducedDims(sce)$UMAP <- umap_embed
+
+sce <- slingshot(sce, clusterLabels = cluster_ids, reducedDim = "UMAP",
+                  start.clus = "1", approx_points = 100)
+
+print(slingLineages(sce))
+```
+
+restrict to lineage 1 only - no refit, just filter, same fix used for the
+human data. reusing the pseudotime already computed, not re-deriving it
+```{r}
+pt_matrix <- slingPseudotime(sce)
+lineage1_pt <- pt_matrix[, 1]
+
+lineage1_cells <- names(lineage1_pt)[!is.na(lineage1_pt)]
+cat(sprintf("lineage 1 cells: %d (was %d)\n", length(lineage1_cells), ncol(so_sat)))
+
+so_sat_l1 <- subset(so_sat, cells = lineage1_cells)
+so_sat_l1$pseudotime <- lineage1_pt[lineage1_cells]
+sce_l1 <- sce[, lineage1_cells]
+
+umap_df_l1 <- as.data.frame(Embeddings(so_sat_l1, "umap"))
+colnames(umap_df_l1) <- c("UMAP1", "UMAP2")
+umap_df_l1$pseudotime <- lineage1_pt[lineage1_cells]
+
+ggplot(umap_df_l1, aes(UMAP1, UMAP2, colour = pseudotime)) +
+  geom_point(size = 0.7, alpha = 0.85) +
+  scale_colour_viridis_c(option = "plasma", name = "Pseudotime") +
+  theme_classic()
+```
+
+find the pax7 peaks - reusing the already-fit 6-gene model from before,
+no need to refit just to find peaks
+```{r}
+sce_ts <- readRDS("tradeseq_genes_of_interest.rds")
+
+pred_pax7 <- predictSmooth(sce_ts, gene = "Pax7", nPoints = 300, tidy = TRUE)
+pred_pax7 <- pred_pax7[pred_pax7$lineage == 1 | pred_pax7$lineage == "1", ]
+
+y <- pred_pax7$yhat
+x <- pred_pax7$time
+is_peak <- c(FALSE, diff(sign(diff(y))) == -2, FALSE)
+
+peaks <- data.frame(time = x[is_peak], value = y[is_peak])
+peaks <- peaks[order(peaks$value, decreasing = TRUE), ]
+print(peaks)
+
+ggplot(pred_pax7, aes(time, yhat)) +
+  geom_line(linewidth = 1) +
+  geom_point(data = peaks, aes(time, value), colour = "red", size = 2) +
+  theme_classic() +
+  labs(title = "Pax7 smooth curve - candidate peaks marked", x = "Pseudotime", y = "Expression")
+```
+
+--- manual step: set the two window boundaries from the plot/table above ---
+```{r}
+window1_range <- c(0, 0)   # EDIT ME - around the first peak
+window2_range <- c(0, 0)   # EDIT ME - around the second peak
+```
+
+subset lineage 1 cells by pseudotime into the two windows
+```{r}
+so_window1 <- subset(so_sat_l1, subset = pseudotime >= window1_range[1] & pseudotime <= window1_range[2])
+so_window2 <- subset(so_sat_l1, subset = pseudotime >= window2_range[1] & pseudotime <= window2_range[2])
+
+cat(sprintf("window 1: %d cells\n", ncol(so_window1)))
+cat(sprintf("window 2: %d cells\n", ncol(so_window2)))
+```
+
+feature plot for each window
+```{r}
+FeaturePlot(so_window1, features = genes_of_interest, order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+```
+
+```{r}
+FeaturePlot(so_window2, features = genes_of_interest, order = TRUE, ncol = 3) &
+  scale_colour_distiller(palette = "Spectral", direction = -1)
+```
+
+build the matching sce for each window, subsetting from sce_l1 - same
+cells, same pseudotime, no re-embedding needed since these are small,
+narrow slices of an already-established lineage
+```{r}
+sce_window1 <- sce_l1[, colnames(so_window1)]
+sce_window2 <- sce_l1[, colnames(so_window2)]
+```
+
+save both windows - distinct filenames, no collision with the full-lineage
+cache or between the two windows
+```{r}
+saveRDS(so_window1, "so_sat_mouse_window1.rds")
+saveRDS(sce_window1, "sce_sat_mouse_window1.rds")
+
+saveRDS(so_window2, "so_sat_mouse_window2.rds")
+saveRDS(sce_window2, "sce_sat_mouse_window2.rds")
+```

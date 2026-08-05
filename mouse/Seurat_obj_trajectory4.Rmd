@@ -1,0 +1,341 @@
+---
+title: "Seurat_obj_trajectory3"
+output: html_document
+date: "2026-05-29"
+---
+
+This markdown is an update on the trajectory analysis following my conversation with Pam on 5/27
+
+First, lets load the analysis we did from last time, making note of what we change:
+```{r}
+# load required libraries
+library(monocle3)
+library(Seurat) # We need to adjust Seurat obj for the monocle3 package
+library(dplyr)
+library(ggplot2)
+
+# load .rds file
+so_sat <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/so_sat.rds')
+
+# fit it for clustering and trajectory analysis
+so_sat <- NormalizeData(so_sat)
+so_sat <- FindVariableFeatures(so_sat, nfeatures = 2000) # look into this
+
+# this is required or else R throws an error: No layer matching pattern 'scale.data' not found. Please run ScaleData and retry
+so_sat <- ScaleData(so_sat)
+
+so_sat <- RunPCA(so_sat)
+
+# get the raw RNA counts matrix
+expression_matrix <- GetAssayData(so_sat, assay = 'RNA', layer = 'counts')
+
+# get the cell metadata 
+# labels of the cells (timepoints, which cluster, experimental information)
+cell_metadata <- so_sat@meta.data
+
+# monocle3 strictly requires a gene annotation dataframe with a 'gene_short_name' column
+gene_annotation <- data.frame(gene_short_name = rownames(expression_matrix), row.names = rownames(expression_matrix))
+
+# build the monocle3 object
+cds <- new_cell_data_set(expression_matrix, cell_metadata = cell_metadata, gene_metadata = gene_annotation)
+```
+
+While all of that is standard, the num_dim = 100 parameter in the tutorial may not apply to our situation. We need to understand what the parameter is doing first. 
+```{r}
+# pre-process the data
+cds <- preprocess_cds(cds, num_dim = 100)
+
+# num_dim is essentially the number of biological patterns you want to focus on
+
+# there are 19311 genes that we are analyzing. when we run preprocess_cds() principle component analysis occurs, compressing the 19311 dimension space into principle components
+# when num_dim = 100, we are telling the algorithm to focus on the 100 most important biological patterns
+
+# how many patterns do we actually want to focus on? we want to choose a number of patterns such that optimizing capturing actual patterns versus patterns of noise. 
+
+# we can estimate this number by visualizing the pricniple components
+plot_pc_variance_explained(cds)
+```
+A good estimation would be around 15-25 PCA components. At this number, we near the transition of actual biological patterns versus describing noise. We want to prevent overfitting 
+
+```{r}
+# change the num_dim based on elbow plot
+# the clustering is actually very sensitive to num_dim... we need to be careful with our selection
+# I choose 17, check Optimal_num_dim.Rmd
+cds <- preprocess_cds(cds, num_dim = 24)
+
+# reduce dimensionality
+cds <- reduce_dimension(cds)
+
+# cluster the cells
+cds <- cluster_cells(cds)
+
+# plot the clustering 
+plot_cells(cds, 
+           color_cells_by = "cluster", # we need to find name of the col to color by real time-points
+           label_cell_groups = TRUE,  
+           group_label_size = 5,
+           show_trajectory_graph = FALSE) 
+```
+Okay, after messing around with the number of clusters, I realize that it is very sensitive to num_dim. We need to do more analysis before we choose a val for num_dim. For now, I think 16 is good
+
+The next thing I need to figure out is how to color in the cells according to their timestamp (non_ing, 0_5dpi, 1dpi, etc). We first need to find where in monocle3 it is stored.
+```{r}
+head(cds)
+```
+lets call on the colData() function to open up the monocle3 object to extract metadata table
+```{r}
+head(colData(cds))
+```
+lets look inside timepoint
+```{r}
+head(colData(cds)$timepoint)
+```
+
+Okay! when we ran color_cells_by = "cluster" it was extracting the data from here. now, we can just change the "cluster" to "timepoint" to color by time
+```{r}
+plot_cells(cds, 
+           color_cells_by = "timepoint", 
+           label_cell_groups = FALSE, 
+           group_label_size = 4, # make the labels bigger
+           show_trajectory_graph = FALSE,
+           cell_size = .7)
+```
+Now we can see how the timepoints are labeled. To further asses this, lets look at the individual genes and then the trajectory
+
+```{r}
+library(dplyr)
+library(tidyr)
+
+# 1. Extract the normalized expression matrix for your genes
+# (Ensure "Sepn1" matches your row names exactly, e.g., "SELENON")
+expr_matrix <- normalized_counts(cds)[c("Sepn1", "Ell2"), ]
+
+# 2. Convert to a dataframe and attach Cluster and Timepoint metadata
+expr_df <- as.data.frame(as.matrix(t(expr_matrix)))
+expr_df$Cluster <- as.factor(clusters(cds))
+# IMPORTANT: Change "timepoint" below to your actual metadata column name (e.g., "dpi", "Day")
+expr_df$Timepoint <- colData(cds)$timepoint 
+
+# -------------------------------------------------------------------
+# TABLE 1: OVERALL CLUSTER METRICS (The "Total Expression" Proof)
+# -------------------------------------------------------------------
+cluster_summary <- expr_df %>%
+  group_by(Cluster) %>%
+  summarize(
+    Total_Cells_In_Cluster = n(),
+    
+    # SEPN1 STATS
+    Sepn1_Num_Expressing = sum(Sepn1 > 0),
+    # Average expression ONLY among cells that actually express it
+    Sepn1_Avg_Expr = round(mean(Sepn1[Sepn1 > 0]), 3), 
+    # Total Expression Volume (Num Cells * Expression Level)
+    Sepn1_Total_Expr_Volume = round(sum(Sepn1), 3),
+    
+    # ELL2 STATS
+    Ell2_Num_Expressing = sum(Ell2 > 0),
+    Ell2_Avg_Expr = round(mean(Ell2[Ell2 > 0]), 3),
+    Ell2_Total_Expr_Volume = round(sum(Ell2), 3)
+  ) %>%
+  # Replace any NaNs with 0 (happens if a cluster has 0 expressing cells)
+  mutate(across(everything(), ~replace_na(., 0)))
+
+print("--- TABLE 1: OVERALL CLUSTER METRICS ---")
+print(cluster_summary)
+```
+```{r}
+library(dplyr)
+library(tidyr)
+
+# -------------------------------------------------------------------
+# TABLE 2A: TIMEPOINT BREAKDOWN FOR SEPN1 EXPRESSING CELLS
+# -------------------------------------------------------------------
+sepn1_timepoint_breakdown <- expr_df %>%
+  filter(Sepn1 > 0) %>% # ONLY look at cells expressing Sepn1
+  group_by(Cluster, Timepoint) %>%
+  summarize(
+    Sepn1_Expressing_Cells = n(),
+    .groups = 'drop'
+  ) %>%
+  # Pivot so Timepoints are columns
+  pivot_wider(names_from = Timepoint, values_from = Sepn1_Expressing_Cells, values_fill = 0)
+
+print("--- TABLE 2A: SEPN1 TIMEPOINT BREAKDOWN ---")
+print(sepn1_timepoint_breakdown)
+
+# -------------------------------------------------------------------
+# TABLE 2B: TIMEPOINT BREAKDOWN FOR ELL2 EXPRESSING CELLS
+# -------------------------------------------------------------------
+ell2_timepoint_breakdown <- expr_df %>%
+  filter(Ell2 > 0) %>% # ONLY look at cells expressing Ell2
+  group_by(Cluster, Timepoint) %>%
+  summarize(
+    Ell2_Expressing_Cells = n(),
+    .groups = 'drop'
+  ) %>%
+  # Pivot so Timepoints are columns
+  pivot_wider(names_from = Timepoint, values_from = Ell2_Expressing_Cells, values_fill = 0)
+
+print("--- TABLE 2B: ELL2 TIMEPOINT BREAKDOWN ---")
+print(ell2_timepoint_breakdown)
+```
+
+```{r}
+library(ggplot2)
+library(RColorBrewer)
+# genes we are interested in plotting
+# we expect to see a transition of expression level from Pax7 to Myf5 to Myod1 to Myog 
+# we then want to use the expected trajectory to find where Sepn1 and Ell2 are expressed in this response to injury
+target_genes <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+
+plot_cells(cds, 
+           genes = target_genes, 
+           show_trajectory_graph = FALSE,
+           cell_size = 1) + 
+
+  # add a different color scale 
+  scale_color_distiller(palette = "Spectral", direction = -1, name = "Expression")
+# I think its better to keep expression level as a percentage rather than a number for normalizatin 
+```
+Based on this, it looks like Pax7 starts in cluster 4, then Myf5 and Myod1 are expressed in cluster 3, then Myog is expressed in cluster 1.
+
+Along this trajectory, Sepn1 and Ell2 are both expressed somewhere around cluster 4.
+
+Now, lets form the trajectory analysis, choosing out pseudotime anchor for Pax7 in cluster 4.
+```{r}
+# this opens up a widget where we pick what node to start at. we can choose an appropriate zero pseudotime node by looking at the Pax7 expression plot. I choose a node in the top left region of cluster 3.
+cds <- learn_graph(cds, use_partition = FALSE)
+starting_cells <- names(clusters(cds)[clusters(cds) == "3"])
+cds <- order_cells(cds, root_cells = starting_cells)
+
+# plot the corresponding pseudotime analysis
+plot_cells(cds,
+           color_cells_by = "pseudotime",
+           label_cell_groups = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           show_trajectory_graph = FALSE)
+
+# plot with the trajectory 
+plot_cells(cds,
+           color_cells_by = "pseudotime",
+           label_cell_groups = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           show_trajectory_graph = TRUE)
+```
+
+Lets plot the target genes along the trajectory to find if they are indeed expressed early on 
+```{r}
+library(ggplot2)
+library(dplyr)
+library(viridis)
+
+# We cannot do this on monocle3, we need to extract the data and plot it via ggplot2
+
+# Create a dataframe with necessary cols for plotting
+
+# Extract the 2d coords of the data (the UMAP)
+umap_df <- as.data.frame(reducedDims(cds)[["UMAP"]])
+
+# Assign UMAP1, UMAP2, pseudotime cols to the X and Y 2d coords
+colnames(umap_df) <- c("UMAP1", "UMAP2")
+
+# Attach pseudotime from the cds
+umap_df$Pseudotime <- pseudotime(cds)
+
+# Attach cols for Sepn1 and Ell2 expression data
+umap_df$Sepn1 <- as.numeric(normalized_counts(cds)["Sepn1", ])
+umap_df$Ell2 <- as.numeric(normalized_counts(cds)["Ell2", ])
+
+umap_df
+```
+```{r}
+
+# Now, we only want to plot the cells where the target genes are highly expressed. To do this we need to first find the max values of each level of expression.
+max_sepn1 <- max(umap_df$Sepn1)
+max_ell2 <- max(umap_df$Ell2)
+
+# Set the threshold for relative expression level
+threshold_multiplier <- 0.50
+
+# Plot Sepn1 gene expression overlapping with pseudotime
+p_sepn1 <- ggplot(umap_df, aes(x = UMAP1, y = UMAP2)) +
+  # add the psuedotime analysis
+  geom_point(aes(color = Pseudotime), size = 0.4) +
+  scale_color_viridis(option = "plasma", name = "Pseudotime") +
+  # add the high gene expression
+  geom_point(size = 4.0, data = filter(umap_df, Sepn1 >= (max_sepn1 * threshold_multiplier)), color = "green") +
+  theme_classic() +
+  labs(title = "Sepn1 Expression Location")
+
+# PLot Ell2 gene expression overlapping with pseudotime
+p_ell2 <- ggplot(umap_df, aes(x = UMAP1, y = UMAP2)) +
+  geom_point(aes(color = Pseudotime), size = 0.4) +
+  scale_color_viridis(option = "plasma", name = "Pseudotime") +
+  geom_point(size = 4.0, data = filter(umap_df, Ell2 >= (max_ell2 * threshold_multiplier)), color = "green") +
+  theme_classic() +
+  labs(title = "Ell2 Expression Location")
+
+p_sepn1
+p_ell2
+```
+
+
+For cryoTRACE, it is easier to use their web application. The tutorials using the package in R are not as good 
+
+Now we need to export the raw counts file and phenotype annotation matrices for use in the cytoTRACE web application 
+```{r}
+# extract the raw counts matrix from your Seurat object
+raw_counts <- GetAssayData(so_sat, assay = "RNA", layer = "counts")
+
+# convert to a standard dataframe
+raw_counts_df <- as.data.frame(as.matrix(raw_counts))
+
+# export to a CSV file
+write.csv(raw_counts_df, file = "CytoTRACE_Expression_Matrix.csv", quote = FALSE)
+```
+
+
+Instead of annotating cell phenotypes, we want to annotate by the cluster which the cell belongs to. Since we ran the clustering function in the monocle3 package we need to extract from cds.
+```{r}
+# extract monocle3 clusters
+monocle_clusters <- clusters(cds)
+
+# for cytoTRACE need to follow guidelines:
+
+# The table should contain two columns, where column 1 contains the single cell IDs corresponding to the columns of the scRNA-seq matrix and column 2 contains the corresponding phenotype labels
+# Please DO NOT include headers in this table.
+
+# create a dataframe to export 
+pheno_df <- data.frame(
+  Cell_ID = names(monocle_clusters), 
+  Phenotype = paste("Cluster", as.character(monocle_clusters))
+)
+
+# export to a CSV file
+write.table(pheno_df, 
+            file = "CytoTRACE_Phenotypes_Corrected.csv", 
+            sep = ",", 
+            row.names = FALSE, 
+            col.names = FALSE, 
+            quote = FALSE)
+```
+
+Results from cytoTRACE:
+```{r, width="50%", fig.align="center", fig.cap="This is a caption", size = "50%"}
+knitr::include_graphics("pheno_plot-1.png")
+```
+This is the box-plot from the cytoTRACE web application. I dont think this agrees with the clusters we made from monocle3...
+
+One big issue here is that it predicts cluster 2 to be the most stem like and cluster 5 to be the least stem like. This disagrees with our earlier clustering and trajectory analysis. 
+
+```{r, out.width="50%", fig.align="center", fig.cap="This is a caption"}
+knitr::include_graphics("2D_plot-1.png")
+```
+This is the 2d visualization from the cytoTRACE web application. This shows a trajectory of differntiation from top left to bottom right. This actually agrees with our trajectory analysis from before. 
+
+```{r, out.width="50%", fig.align="center", fig.cap="This is a caption"}
+#knitr::include_graphics("cytoTRACE_association.png")
+```
+
+

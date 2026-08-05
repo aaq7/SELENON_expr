@@ -1,0 +1,179 @@
+---
+title: "Seurat_obj_trajectory3"
+output: html_document
+date: "2026-05-22"
+---
+
+This markdown is an update on the trajectory analysis following my conversation with Pam on 5/20
+
+Reading the paper by Li et al. 2024, I realized that it would be hard to recreate a pseudotime analysis using the slingshot package previously adopted, which is used mainly for clustering only.
+
+Instead, I found the monocle3 package which enables us to conduct both clustering and pseudotime analysis. The full tutorial can be found on the package's documentation: https://cole-trapnell-lab.github.io/monocle3/
+
+The first thing I want to do is redo the clustering used for trajectory analysis. This requires us to load the seurat obj and extract informtion from it to construct the monocle3 obj. Ideally, we are looking for fewer clusters than before. 
+```{r}
+# load required libraries
+library(monocle3)
+library(Seurat) # We need to adjust Seurat obj for the monocle3 package
+library(dplyr)
+library(ggplot2)
+
+# load .rds file
+so_sat <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/so_sat.rds')
+
+so_sat
+
+# fit it for clustering and trajectory analysis
+so_sat <- NormalizeData(so_sat)
+so_sat <- FindVariableFeatures(so_sat, nfeatures = 2000)
+
+# not necessary
+so_sat <- ScaleData(so_sat)
+
+so_sat <- RunPCA(so_sat)
+
+# get the raw RNA counts matrix
+expression_matrix <- GetAssayData(so_sat, assay = 'RNA', layer = 'counts')
+
+# get the cell metadata 
+# labels of the cells (timepoints, which cluster, experimental information)
+cell_metadata <- so_sat@meta.data
+
+# monocle3 strictly requires a gene annotation dataframe with a 'gene_short_name' column
+gene_annotation <- data.frame(gene_short_name = rownames(expression_matrix), row.names = rownames(expression_matrix))
+```
+Monocle3: a toolkit for analyzing single-cell gene expression experiments.
+
+Monocle3 can help you perform three types of analysis:
+- Clustering, classifying, and counting cells.
+- Constructing single-cell trajectories. Cells transition from one state to another. Monocle 3 helps you discover these transitions.
+- Differential expression analysis. Characterizing new cell types and states begins with comparisons to other.
+```{r}
+# build the monocle3 object
+cds <- new_cell_data_set(expression_matrix, cell_metadata = cell_metadata, gene_metadata = gene_annotation)
+
+# pre-process the data
+# look at what num_dim = 100 means and what we might need 
+cds <- preprocess_cds(cds, num_dim = 100)
+
+# reduce dimensionality
+cds <- reduce_dimension(cds)
+
+# cluster the cells
+cds <- cluster_cells(cds)
+```
+```{r}
+head(cds@metadata)
+
+# we want to append the timepoint label onto the obj and color the clusters in corresponding to timepoint
+
+#look at the cryotrace analysis plots from li et al 2020.
+```
+Plot the clustering graph
+```{r}
+# plot the clustering 
+plot_cells(cds, 
+           color_cells_by = "cluster", # we need to find name of the col to color by real time-points
+           label_cell_groups = TRUE,      
+           show_trajectory_graph = FALSE)  
+```
+This clustering looks better than previously. We only have 5 distinct clusters. The next thing we want to do is understand what each of the clusters actually means through individual gene expression levels. 
+
+scRNA-seq analyzes the gene expression of thousands of genes. The UMAP is a way to visualize the measured gene expression by flattening it down into a 2d plane. UMAP1 is the x-axis of the 2d plane, UMAP2 is the y-axis of the 2d plane. They are both arbitrary coordinates with no biological meaning. 
+
+The clustering algorithm (partition) then groups cells together by similarities in gene expression. The UMAP plane allows us to visualize these clusters. 
+
+We can generalize clusters showing different gene expression trends as a shift in cellular activity. 
+
+Now, lets measure how each of the target genes is expressed thorughout the clusters so that we can assign some sort of trajectory between them.
+```{r}
+# genes we are interested in plotting
+# we expect to see a transition of expression level from Pax7 to Myf5 to Myod1 to Myog 
+# we then want to use the expected trajectory to find where Sepn1 and Ell2 are expressed in this response to injury
+target_genes <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+
+plot_cells(cds, 
+           genes = target_genes, 
+           show_trajectory_graph = FALSE,
+           cell_size = 3)
+# I think its better to keep expression level as a percentage rather than a number for normalizatin 
+```
+Metadata has a label of timepoint. this can give us a sense of how the clustering worked. label dpi as done in paper. 
+
+need to do a cytotrace analysis : argues that cells that are undifferentiated has more genes because they are trying to be a new cell type and will get rid of them once they differentiate 
+
+higher vals are higher stemness, lower vals more differntiation. make sure your colors are consistet 
+
+
+need to do RNA velocity (eventually)
+
+scale of red to blue (more of a gradient)
+
+few cells have pax7 high expression (not many resting)
+
+
+This is pretty good! We can see how the genes are differently expressed, which gives us a better picture of how expression levels change in an individual cell. 
+
+Pax7: There is high expression in cluster 3, and low expression with high density in the rest of the clusters.
+Myf5: There is highest expression in cluster 3, and similar low expression with high density as Pax7.
+Myod1: There is again highest expression in cluster3, but more expression and density in the other clusters than as shown by Pax7 and Myf5.
+Myog: There is high expression in cluster 1, and low expression in clusters 2,4, and 5.
+Sepn1: There is low expression and low density in most of the clusters, but higher density in cluster 5.
+Ell2: There is low expression and low density in most of the clusters, but higher density in cluster 5. 
+
+*Pax7, Myf5, and Myod1 all express in cluster 3 and 5 strongly, whereas sepn1 and Ell2 are expressed more in clusters 1, 2, and 5.
+
+Now that we know the expression levels, we can pick nodes to conduct a pseudotime analysis. 
+```{r}
+# this opens up a widget where we pick what node to start at. we can choose an appropriate zero pseudotime node by looking at the Pax7 expression plot. I choose a node in the top left region of cluster 3.
+cds <- learn_graph(cds, use_partition = FALSE)
+starting_cells <- names(clusters(cds)[clusters(cds) == "3"])
+cds <- order_cells(cds, root_cells = starting_cells)
+
+# plot the corresponding pseudotime analysis
+plot_cells(cds,
+           color_cells_by = "pseudotime",
+           label_cell_groups = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           show_trajectory_graph = FALSE)
+
+# plot with the trajectory 
+plot_cells(cds,
+           color_cells_by = "pseudotime",
+           label_cell_groups = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           show_trajectory_graph = TRUE)
+```
+sepn1 and ell2 expressed earlier in trajectory
+
+Since Pax7 is the known transcription factor present in satellite cells resting phase, we can set it as the zero for pseudotime with respect to muscle response to injury. 
+
+From this plot we can see how the cell progresses its gene expression transiently over pseudotime. The cell starts in the top left (Pax7) and as it expresses Myf5, Myod1, and Myog it moves towards the right. Based on our gene expression plots, it does kind of look like Sepn1 and Ell2 are expressed in clusters towards the top right and bottom right. It might be helpful to overlay where Sepn1 and Ell2 are expressed on this pseudotime analysis 
+
+To match the paper from Li et al. 2024, let's change the color gradient slightly. 
+```{r}
+# plot with the blue color gradient used in Li et al. 2024
+plot_cells(cds,
+           color_cells_by = "pseudotime",
+           label_cell_groups = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           show_trajectory_graph = FALSE) +
+
+  scale_color_gradient(low = "midnightblue", 
+                       high = "lightskyblue", 
+                       na.value = "gray80")
+
+plot_cells(cds,
+           color_cells_by = "pseudotime",
+           label_cell_groups = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           show_trajectory_graph = TRUE) +
+
+  scale_color_gradient(low = "midnightblue", 
+                       high = "lightskyblue", 
+                       na.value = "gray80")
+```

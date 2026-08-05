@@ -1,0 +1,347 @@
+---
+title: "seurat_obj_trajectory"
+output: html_document
+date: "2026-05-17"
+---
+
+Set up the environment
+```{r}
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+```
+
+Load the compressed Seurat object
+```{r}
+# load .rds file
+so_sat <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/so_sat.rds')
+```
+
+View the Seurat object components
+```{r}
+# print the obj statistics
+print(so_sat)
+
+# look at col names
+colnames(so_sat@meta.data)
+
+# view a sample of the seurat obj
+head(so_sat@meta.data, n = 5)
+```
+
+Make plots
+```{r}
+genes_goi <- intersect(c("Sepn1","Ell2", "Pax7", "Myod1", "Myog"), rownames(so_sat))
+so_sat <- NormalizeData(so_sat, verbose = FALSE)
+#levels
+so_sat$timepoint <- factor(so_sat$timepoint,
+                           levels = c("non-inj", "0_5dpi", "0.5dpi", "2dpi", "3_5dpi", "5dpi", "10dpi", "21dpi"))
+
+
+p<- DotPlot(so_sat, features = genes_goi, group.by = "timepoint") + RotatedAxis()
+p
+```
+Dot plot visualization of single cell RNA-seq. The size of the dot represents the percentage of cells expressing the gene, the color intensity shows the average expression level of the gene. 
+
+Pax7 shows a large dark blue dot for the non-inj row. Pax7 shows to be a marker for quiescent (resting) satellite cells for uninjured cells. Before the injury, most MuSC cells are sitting quietly in tissue. 
+
+Myod1 shows a large dark blue dot for the 0_5dpi row. The expression of Myod1 represents a signal for when the satellite cells begin reacting to muscle injury. 
+
+As the dpi increases, we see Myod1 expression go down (symbolic of decrease of early activation) and an increase in Myog expression (shift from activation genes to genes that fuse myscle fibers). We also see some of Pax7 expression increase again, representing the satellite cells returning back to resting state. 
+
+Violin plot
+```{r}
+so_sat$timepoint <- factor(
+  so_sat$timepoint,
+  levels = c("non-inj", "0_5dpi", "0.5dpi", "2dpi", "3_5dpi", "5dpi", "10dpi", "21dpi")
+)
+
+# Violin plots for the same genes
+p<- VlnPlot(
+  so_sat,
+  features = c("Sepn1","Ell2","Cd36", "Pax7", "Myod1","Myog"),
+  group.by = "timepoint",
+  pt.size = 0.3  # adjust point size to see cells
+) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p
+
+```
+Violin plots show you the probability distribution of expression across all cells in a cluster.
+
+The colored shape outlines the density of the dots. Where the violin is wide, it means a large number of cells have that specific expression level. Where it is skinny, very few cells have that expression level.
+
+Looking at Pax7 plot, there is a clear abundance of high-expression in satellite cells at the non-inj time stamp. This indicates how it is present in resting state of the cells.
+
+Looking at Myod1 plot, there is an abundance of expression right after the injury. This indicates a transition to reacting and recovering from the injury. 
+
+Looking at Myog plot, we can see that there is later expression only after 3-5 dpi range. This shows a role of Myog in the muscle recovery and fusing of muscle fibers.
+
+Gene co-expression
+```{r}
+library(Matrix)
+# 0) Pick the exact gene names present in your object
+candidates <- c("Sepn1","Selenon","Ell2","Cd36", "Pax7","Myod1","Myog")
+genes <- intersect(candidates, rownames(so_sat))
+if (length(genes) < 2) stop("Fewer than 2 of the requested genes found in so_sat")
+
+# 1) Build a tiny log-normalized matrix just for these genes (no full NormalizeData needed)
+cnt <- GetAssayData(so_sat, assay = "RNA", layer = "counts")[genes, , drop = FALSE]  # sparse genes x cells
+lib <- Matrix::colSums(cnt)
+lib[lib == 0] <- 1
+expr <- log1p(1e4 * cnt %*% Diagonal(x = 1/lib))  # log1p(CPM*1e4); stays sparse
+expr_df <- as.data.frame(t(as.matrix(expr)))      # cells x genes (small)
+
+# -------------------------
+# (A) Gene–gene correlation heatmap
+# -------------------------
+cors <- cor(expr_df, method = "spearman", use = "pairwise.complete.obs")
+cors_df <- reshape2::melt(cors, varnames = c("gene1","gene2"), value.name="rho")
+
+p<-ggplot(cors_df, aes(gene1, gene2, fill = rho)) +
+  geom_tile() + scale_fill_gradient2(limits=c(-1,1)) +
+  coord_fixed() + labs(title = "Gene–gene co-expression (Spearman ρ)",
+                       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12)
+
+p
+
+```
+Spearman correlation (ρ) is a statistical test that measures the strength and direction of the relationship between two ranked variables.
+
+Co-expression plots tell us how if one gene is expressed, will another gene also be expressed.
+
+Based in this plot we can see really only 1 notable trend. Myog and Pax7 have a red square meaning that they are never expressed together. This makes sense since Pax7 indicates the satellite cell is in resting state and Myog indicates that the cell is in its recovery stage. These two stages cannot overlap, since a cell cannot be resting and also be recovering muscle injury. 
+
+Furthermore, we see in the plot that Myod1 and Pax7 are light red for co-expression. This shows that they are not usually expressed together, showing a distinction between resting and reacting stages.
+
+Lastly, we see that there is light blue co-expression for Myog and Myod1. This indicates that as the cell switches from resting to reaction, it starts to simultaneously express genes needed for recovery stage. 
+
+More co-expression
+```{r}
+# Pick whatever exists (Sepn1 vs Selenon) + others
+genes_req <- c("Sepn1","Selenon","Ell2","Cd36", "Pax7","Myod1","Myog")
+genes <- intersect(genes_req, rownames(so_sat))
+stopifnot(length(genes) >= 2)
+
+# Counts → lightweight log-normalized expr for just these genes (cells x genes)
+cnt <- GetAssayData(so_sat, assay = "RNA", layer = "counts")[genes, , drop = FALSE]  # genes x cells
+lib <- Matrix::colSums(cnt); lib[lib == 0] <- 1
+expr <- log1p(1e4 * cnt %*% Matrix::Diagonal(x = 1/lib))  # genes x cells
+expr_df <- as.data.frame(t(as.matrix(expr)))               # cells x genes
+
+
+#Pairwise scatter matrix 
+# expr_df is cells x genes (from earlier)
+if (!requireNamespace("GGally", quietly = TRUE)) install.packages("GGally")
+
+GGally::ggpairs(
+  expr_df[, genes, drop = FALSE],
+  lower = list(continuous = GGally::wrap("points", alpha = 0.15, size = 0.3)),
+  upper = list(continuous = GGally::wrap("cor", method = "spearman")),
+  diag  = list(continuous = "densityDiag")
+)
+```
+Pairwise scatter plot matrix 
+
+Diagonal lines: Density plot, shows the expression of the cell over time 
+
+Upper right: Correlation values, how correlated each pair is to eachother 
+"***" means statistically significant correlation
+"." means weak or no correlation
+
+Lower left: Cell scatter plots, expression of two genes for a single cell (each dot is a cell)
+
+Pax7 and Myog have a super massive negative correlation. This shows that it is nearly impossible that a cell is expressing genes for both the resting and reacting stages of muscle injury response.
+
+Pax7 and Myod1 also have a large negative correlation. This provides statistcial evidence that they are not expressed together.
+
+Furthermore, it shows a positive significant correlation between Myog and Myod1. This demonstrates that Myog is expressed upon the reaction to injury which expressed Myod1. 
+
+Lastly if we look at Sepn1 there is small correlation. This shows that it acts independently of the genes prominent in transitions between resting, reaction, and recovery. 
+
+
+Co-Detection plots
+```{r}
+# counts for genes (genes x cells)
+cnt <- GetAssayData(so_sat, assay = "RNA", layer = "counts")[genes, , drop = FALSE]
+
+# cells x genes boolean
+det <- as.data.frame(as.matrix(t(cnt > 0)))
+det <- det[, genes, drop = FALSE]
+
+det$combo <- apply(det[, genes, drop = FALSE], 1, function(z) {
+  on <- genes[which(z)]
+  if (length(on) == 0) "" else paste(on, collapse = "+")
+})
+tab <- table(det$combo)
+bar_df <- as.data.frame(tab, stringsAsFactors = FALSE)
+colnames(bar_df) <- c("combo", "cells")     # <-- make sure these exist
+bar_df <- subset(bar_df, combo != "")       # drop the "no gene detected" bucket
+bar_df <- bar_df[order(bar_df$cells, decreasing = TRUE), , drop = FALSE]
+
+ggplot(bar_df, aes(x = reorder(combo, cells), y = cells)) +
+  geom_col() +
+  coord_flip() +
+  labs(title = "Co-detection of target genes (>0 counts)",
+       x = "Gene combination", y = "Number of cells") +
+  theme_minimal(base_size = 12)
+
+
+tp <- so_sat$timepoint[match(rownames(det), colnames(so_sat))]
+det$timepoint <- tp
+
+tab_tp <- as.data.frame(table(det$combo, det$timepoint), stringsAsFactors = FALSE)
+colnames(tab_tp) <- c("combo", "timepoint", "cells")
+tab_tp <- subset(tab_tp, combo != "")
+
+ggplot(tab_tp, aes(x = reorder(combo, cells), y = cells)) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~ timepoint, scales = "free_y") +
+  labs(title = "Co-detection by timepoint", x = "Gene combination", y = "Cells") +
+  theme_minimal(base_size = 12)
+```
+
+Co-detection bar chart
+
+This shows what combinations of genes are commonly expressed by the satellite cells
+
+Based on the plot we can see that Pax7 alone is the most commonly expressed pair. 
+
+Myod1+Myog is also commonly expressed, which shows that when a cell reacts to the injury it expresses more Myog for recovery. 
+
+Look at the fourth and fifth bars (Sepn1+Pax7 and Sepn1+Pax7+Myod1). Sepn1 is comfortably co-existing in cells that are purely resting, as well as cells that are just waking up.
+
+
+
+Trajectory Analysis using slingshot package
+
+ref(https://nbisweden.github.io/workshop-archive/workshop-scRNAseq/2020-01-27/labs/compiled/slingshot/slingshot.html)
+
+Load the required packages for slingshot 
+```{r}
+library(slingshot)
+library(cowplot)
+```
+Process Seurat obj for slingshot
+```{r}
+# Data analysis with Seurat pipeline
+so_sat <- NormalizeData(so_sat)
+so_sat <- FindVariableFeatures(so_sat, nfeatures = 2000)
+so_sat <- ScaleData(so_sat)
+so_sat <- RunPCA(so_sat)
+```
+
+Normalize for sequence depth
+Find genes that are highly expressed in some cells but not others
+Shift so that the mean is 0 and the variance is 1
+Compress data into core principle components that represent major sources of variation
+
+```{r}
+so_sat <- FindNeighbors(so_sat, dims = 1:10)
+so_sat <- FindClusters(so_sat, resolution = 1)
+so_sat <- RunUMAP(so_sat, n.neighbors = 10, dims = 1:10, spread = 2, min.dist = 0.3)
+DimPlot(so_sat, group.by = "RNA_snn_res.1", label = TRUE)
+```
+
+Calculate the distance between cells based on PCA and link similar cells. Then, using this network of linked cells group them into clusters using the Louvain algorithm.
+  
+    https://www.puppygraph.com/blog/louvain
+
+Visualize with UMAP and DimPlot
+```{r}
+dimred <- so_sat@reductions$umap@cell.embeddings
+clustering <- so_sat$RNA_snn_res.1
+
+# adjust to work with tutorial
+names(clustering) <- colnames(so_sat)
+rownames(dimred) <- colnames(so_sat)
+
+counts <- as.matrix(GetAssayData(so_sat, assay = "RNA", layer = "counts")[VariableFeatures(so_sat), ])
+```
+
+Extract the UMAP coords and the cell clusters. For the tutorial to work, we then need to attach cell barcodes back onto the clustered data. Finally, pull gene expression counts for only the 2000 most highly expressed genes. 
+
+Trajectory inference with Slingshot
+
+Defining cell lineages with Slingshot
+```{r}
+# run Slingshot lineage identification
+set.seed(1)
+lineages <- getLineages(
+  data = dimred, 
+  clusterLabels = clustering,
+  start.clus = "0"  
+)
+
+# print the calculated paths to the console
+print(lineages)
+```
+```{r}
+# Create and define color pallete
+# We need to specifcy colors to differentiate the sectioned clusters
+library(RColorBrewer)
+pal <- c(brewer.pal(9, "Set1"), brewer.pal(8, "Set2"))
+
+# plot the lineages, these are transition states between clusters of the cells
+par(mfrow = c(1, 2))
+plot(dimred[, 1:2], col = pal[as.factor(clustering)], cex = 0.5, pch = 16, main="Clusters")
+for (i in levels(as.factor(clustering))) {
+    text(mean(dimred[clustering == i, 1]), mean(dimred[clustering == i, 2]), labels = i, font = 2, cex = 1.2)
+}
+plot(dimred[, 1:2], col = pal[as.factor(clustering)], cex = 0.5, pch = 16, main="Lineages")
+lines(SlingshotDataSet(lineages), lwd = 3, col = "black")
+```
+```{r}
+# run slingshot lineage identification
+# now that we have created these clusters and lineages we need to now make use of them
+set.seed(1)
+lineages <- getLineages(
+  data = dimred, 
+  clusterLabels = clustering, 
+  start.clus = 
+)
+print(lineages)
+
+# plot the lineages side-by-side
+par(mfrow = c(1, 2))
+
+plot(dimred[, 1:2], col = pal[as.factor(clustering)], cex = 0.5, pch = 16, main = "Clusters")
+for (i in levels(as.factor(clustering))) {
+    text(mean(dimred[clustering == i, 1]), mean(dimred[clustering == i, 2]), labels = i, font = 2, cex = 1.2)
+}
+
+plot(dimred[, 1:2], col = pal[as.factor(clustering)], cex = 0.5, pch = 16, main = "Lineages")
+
+lines(SlingshotDataSet(lineages), lwd = 3, col = 'black')
+```
+
+Defining Principle Curves --- smoothed line that fits to clustered data
+```{r}
+curves <- getCurves(
+  lineages, 
+  approx_points = 300,  
+  thresh = 0.01, 
+  stretch = 0.8, 
+  allow.breaks = FALSE, 
+  shrink = 0.99
+)
+
+plot(dimred[, 1:2], col = pal[as.factor(clustering)], cex = 0.5, pch = 16, main = "Principal Curves")
+lines(SlingshotDataSet(curves), lwd = 3, col = 'black')
+```
+
+
+Around the red cluster is where the resting cells are. As you move away from the clusters, you move forward in time. The cells then wake up, respond, and recover the muscle injury. These changing states are reflected by the principle curves. 
+
+myf5 is in the dataset 
+
+```{r}
+cat("\n--- Numbered Clusters vs. Injury Timeline ---\n")
+print(table(so_sat$RNA_snn_res.1, so_sat$timepoint))
+
+cat("\n--- Numbered Clusters vs. Original Cell Labels ---\n")
+print(table(so_sat$RNA_snn_res.1, so_sat$cluster))
+```

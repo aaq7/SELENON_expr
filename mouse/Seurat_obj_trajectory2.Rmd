@@ -1,0 +1,156 @@
+---
+title: "Seurat_obj_trajectory2"
+output: html_document
+date: "2026-05-21"
+---
+
+This markdown is an update on the trajectory analysis following my conversation with Pam on 5/20
+
+The first thing I want to do is recreate the trajectory analysis with fewer clusters. This the exact same code from my other markdown file with one change, which is commented. 
+```{r}
+library(slingshot)
+library(cowplot)
+library(Seurat)
+
+so_sat <- readRDS('/Users/aaronquan/Desktop/Beggs Lab/Muscle_scRNA/so_sat.rds')
+
+
+# Data analysis with Seurat pipeline
+so_sat <- NormalizeData(so_sat)
+so_sat <- FindVariableFeatures(so_sat, nfeatures = 2000)
+so_sat <- ScaleData(so_sat)
+so_sat <- RunPCA(so_sat)
+
+so_sat <- FindNeighbors(so_sat, dims = 1:10)
+
+
+# Lower the resolution to change the number of clusters
+so_sat <- FindClusters(so_sat, resolution = 0.1)
+
+so_sat <- RunUMAP(so_sat, n.neighbors = 10, dims = 1:10, spread = 2, min.dist = 0.3)
+
+# Lower the resolution to change the number of clusters
+DimPlot(so_sat, group.by = "RNA_snn_res.0.1", label = TRUE)
+
+dimred <- so_sat@reductions$umap@cell.embeddings
+
+# Lower the resolution to change the number of clusters
+clustering <- so_sat$RNA_snn_res.0.1
+
+# adjust to work with tutorial
+names(clustering) <- colnames(so_sat)
+rownames(dimred) <- colnames(so_sat)
+
+counts <- as.matrix(GetAssayData(so_sat, assay = "RNA", layer = "counts")[VariableFeatures(so_sat), ])
+
+# run Slingshot lineage identification
+set.seed(1)
+lineages <- getLineages(
+  data = dimred, 
+  clusterLabels = clustering,
+  start.clus = "0"  
+)
+```
+This is good! We can see the data condensing now into 6 clusters (with onecluster that is kind of negligible). We can now try to assign labels to the cells based on gene expression.
+
+Lets try to recreate the type of gene labeling from the paper (Li et al. 2024)
+
+```{r}
+# The genes we are interested in observing
+target_genes <- c("Pax7", "Myf5", "Myod1", "Myog", "Ell2", "Sepn1")
+
+# Use feature plot to view the expression of each of these genes in the clusters
+FeaturePlot(so_sat, 
+            features = target_genes, 
+            ncol = 3,          # format into 3 cols
+            order = TRUE,      
+            pt.size = 0.5)     
+```
+Okay, now we want to work towards creating a trajectory analysis where we can see the transition between expression of these genes. 
+
+Pax7, Myf5, Myod1, Myog are transcription factors that cannot all be used by a cell at the same time.
+
+Pax7 --> Myf5 --> Myod1 --> Myog
+
+Use this trajectory to find out where Ell2 and Sepn1 are expressed 
+
+
+Plot the lineages for trajectory analysis
+```{r}
+num_clusters <- length(unique(clustering))
+pal <- hcl.colors(num_clusters, palette = "Dynamic")
+
+# plot the lineages, these are transition states between clusters of the cells
+par(mfrow = c(1, 2))
+plot(dimred[, 1:2], col = pal[as.factor(clustering)], cex = 0.5, pch = 16, main="Lineages")
+lines(SlingshotDataSet(lineages), lwd = 3, col = "black")
+```
+This doesn't look that great, there is not clear trajectory as we expected
+
+Plot the principle curves of trajectory analysis
+```{r}
+curves <- getCurves(
+  lineages, 
+  approx_points = 300,  
+  thresh = 0.01, 
+  stretch = 0.8, 
+  allow.breaks = FALSE, 
+  shrink = 0.99
+)
+
+plot(dimred[, 1:2], col = pal[as.factor(clustering)], cex = 0.5, pch = 16, main = "Principal Curves")
+lines(SlingshotDataSet(curves), lwd = 3, col = 'black')
+```
+
+Lets come back to trajectory analysis and instead focus on pseudotime.
+
+```{r}
+library(monocle3)
+```
+
+```{r}
+# Load required libraries
+library(monocle3)
+library(SeuratWrappers)
+library(ggplot2)
+
+
+# Convert your pre-processed Seurat object into a Cell Data Set (cds)
+cds <- as.cell_data_set(so_sat)
+rowData(cds)$gene_short_name <- rownames(rowData(cds))
+
+# Calculate size factors and cluster using Monocle's backend
+cds <- estimate_size_factors(cds)
+cds <- cluster_cells(cds)
+
+# Learn the trajectory graph (This draws the black lines and nodes)
+cds <- learn_graph(cds)
+starting_cells <- rownames(colData(cds)[colData(cds)$RNA_snn_res.0.1 == "1", ])
+
+# Order cells using these specific cells as the root
+cds <- order_cells(cds, root_cells = starting_cells)
+
+# Plot the trajectory colored by the calculated Pseudotime
+plot_cells(cds,
+           color_cells_by = "pseudotime",
+           label_cell_groups = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           graph_label_size = 1.5, 
+           cell_size = 0.5) +
+  ggtitle("Pseudotime Trajectory (Matches Fig F & I)")
+
+# Define the professor's exact gene list (using Mouse nomenclature)
+target_genes <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+
+# Plot each gene's expression directly onto the trajectory tree
+plot_cells(cds,
+           genes = target_genes,
+           show_trajectory_graph = TRUE,
+           label_cell_groups = FALSE,
+           label_leaves = FALSE,
+           label_branch_points = FALSE,
+           cell_size = 0.5) +
+  theme(legend.position = "right") +
+  ggtitle("Gene Expression Across Trajectory")
+```

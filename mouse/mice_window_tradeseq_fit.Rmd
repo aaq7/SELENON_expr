@@ -1,0 +1,94 @@
+---
+title: "mice_window_tradeseq_fit"
+output: html_document
+date: "2026-07-25"
+---
+
+set this once, then run the whole notebook. run it twice total, once with
+each value, before moving to the heatmap notebook
+```{r}
+window_id <- "window1"   # EDIT ME - "window1" or "window2"
+```
+
+```{r}
+library(Seurat)
+library(SingleCellExperiment)
+library(slingshot)
+library(tradeSeq)
+library(dplyr)
+
+so_sat <- readRDS(sprintf("so_sat_mouse_%s.rds", window_id))
+sce <- readRDS(sprintf("sce_sat_mouse_%s.rds", window_id))
+
+genes_of_interest <- c("Pax7", "Myf5", "Myod1", "Myog", "Sepn1", "Ell2")
+```
+
+fit just the 6 genes of interest
+```{r}
+small_gam_path <- sprintf("sce_ts_small_mouse_%s.rds", window_id)
+if (file.exists(small_gam_path)) {
+  sce_ts <- readRDS(small_gam_path)
+} else {
+  sce_small <- sce[rownames(sce) %in% genes_of_interest, ]
+  set.seed(42)
+  sce_ts <- fitGAM(sce_small, nknots = 6, verbose = TRUE)
+  saveRDS(sce_ts, small_gam_path)
+  rm(sce_small)
+}
+```
+
+fit the rest of the genes in batches
+```{r}
+batch_dir <- sprintf("gam_batches_mouse_%s", window_id)
+dir.create(batch_dir, showWarnings = FALSE)
+
+var_features <- head(VariableFeatures(so_sat), 300)
+counts_mat <- GetAssayData(so_sat, assay = "RNA", layer = "counts")
+min_cells <- max(30, round(0.01 * ncol(so_sat)))
+detected_enough <- rowSums(counts_mat[var_features, ] > 0) >= min_cells
+var_features <- var_features[detected_enough]
+
+batch_size <- 20
+gene_batches <- split(var_features, ceiling(seq_along(var_features) / batch_size))
+batch_objects <- vector("list", length(gene_batches))
+for (i in seq_along(gene_batches)) {
+  batch_path <- file.path(batch_dir, paste0("batch_", i, ".rds"))
+  if (file.exists(batch_path)) {
+    batch_objects[[i]] <- readRDS(batch_path)
+    next
+  }
+  sce_batch <- sce[rownames(sce) %in% gene_batches[[i]], ]
+  message(sprintf("fitting batch %d / %d (%d genes)", i, length(gene_batches), length(gene_batches[[i]])))
+  fit <- tryCatch(
+    fitGAM(sce_batch, nknots = 3, verbose = FALSE),
+    error = function(e) {
+      message(sprintf("batch %d failed, skipping: %s", i, conditionMessage(e)))
+      NULL
+    }
+  )
+  if (!is.null(fit)) {
+    saveRDS(fit, batch_path)
+    batch_objects[[i]] <- fit
+  }
+}
+batch_objects <- Filter(Negate(is.null), batch_objects)
+message(sprintf("%d / %d batches fit successfully", length(batch_objects), length(gene_batches)))
+
+assoc_list <- lapply(batch_objects, function(obj) {
+  res <- associationTest(obj, lineages = TRUE)
+  res$gene <- rownames(res)
+  res
+})
+small_assoc <- associationTest(sce_ts, lineages = TRUE)
+small_assoc$gene <- rownames(small_assoc)
+assoc_list[[length(assoc_list) + 1]] <- small_assoc
+
+assoc_res <- bind_rows(assoc_list)
+assoc_res <- assoc_res[!duplicated(assoc_res$gene), ]
+assoc_res <- assoc_res[order(assoc_res$waldStat, decreasing = TRUE), ]
+rownames(assoc_res) <- assoc_res$gene
+
+saveRDS(assoc_res, sprintf("assoc_res_mouse_%s.rds", window_id))
+rm(sce)
+gc()
+```
